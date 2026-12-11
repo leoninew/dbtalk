@@ -1,8 +1,14 @@
 # Release Notes
 
-Organized by Git commit date. Each entry focuses on user-facing capabilities and behavior changes, with short commit hashes at the end; internal refactors, test adjustments, and release pipeline work are not listed. The current version is `0.42.0`. For command details see the [database manual](docs/database.md), [MySQL](docs/mysql.md), [PostgreSQL](docs/postgres.md), and [batch backup](docs/backup.md) guides.
+Organized by Git commit date. Each entry focuses on user-facing capabilities and behavior changes, with short commit hashes at the end; internal refactors, test adjustments, and release pipeline work are not listed. The current version is `0.43.1`. For command details see the [database manual](docs/database.md), [MySQL](docs/mysql.md), [PostgreSQL](docs/postgres.md), and [batch backup](docs/backup.md) guides.
 
 Chinese version: [RELEASE.md](RELEASE.md).
+
+## 2026-11-17
+
+- Added dated release notes (`RELEASE.md` and `RELEASE.en.md`) and fixed the `<connection>_<database>` directory layout example in the batch backup guide.
+
+Commits: `d5f1bac`.
 
 ## 2026-11-15
 
@@ -13,15 +19,15 @@ Commits: `a1d1ada`.
 
 ## 2026-11-02
 
-- SQL Server support: `query`/`exec` reuse the existing execution flow, SQL files split on standalone `GO` lines, and no system ODBC is required.
+- SQL Server support: `query`/`exec` reuse the existing execution flow (without database-enforced read-only mode), SQL files split on standalone `GO` lines, and no system ODBC is required.
 - JSONL export and import now work across SQLite, MySQL, PostgreSQL, and SQL Server; SQL Server accepts explicit identity values, upserts on the full primary key, and preflights type and precision before import.
-- Documented limits: transfer only covers the connection's default schema and cross-schema foreign keys fail explicitly; precision- or offset-sensitive types such as `datetime2(7)`, `time(7)`, and `datetimeoffset` are excluded from transfer, while `query`/`exec` are unaffected.
+- Documented limits: transfer only covers the connection's default schema and cross-schema foreign keys fail explicitly; precision- or offset-sensitive types (`datetime2(7)`, `time(7)`, `datetimeoffset`) as well as `XML`, spatial, CLR, and `sql_variant` are excluded from transfer, while `computed`, `rowversion`/`timestamp`, and `generated always` columns are rejected on export and not accepted explicitly on import (`query`/`exec` are unaffected); JSONL headers emit `mssql` as the source and require a supporting reader version.
 
 Commits: `2341deb`.
 
 ## 2026-10-15
 
-- MySQL and PostgreSQL `session list/kill`: list client sessions for a database and terminate them, optionally waiting for exit with `--wait`, reporting `requested`, `terminated`, `gone`, `changed`, `failed`, `timeout`, or `not_attempted` per target.
+- MySQL and PostgreSQL `session list/kill`: list client sessions for a database and terminate them (`kill` requires `--yes`, targeting a single `--id` or all matching sessions in the current database), optionally waiting for exit with `--wait`, reporting `requested`, `terminated`, `gone`, `changed`, `failed`, `timeout`, or `not_attempted` per target; adds required `session.poll_interval_seconds` setting (`0.1` by default, overridable via `DBTALK_SESSION__POLL_INTERVAL_SECONDS`).
 - `schema drop --if-exists` works on MySQL and PostgreSQL; PostgreSQL also accepts `--force`, which attempts to terminate connections to the target database with `WITH (FORCE)` before dropping it.
 - CLI lifecycle logging and sanitized error details are introduced, and `--verbose` moves to the root command (`dbtalk -v <command>`).
 - Agent skills reuse existing `DBTALK_DSN_*` and password variables before adding missing configuration.
@@ -68,6 +74,12 @@ Commits: `048f9e8`, `a0adc0b`.
 
 Commits: `26f9a20`.
 
+## 2026-09-27
+
+- Declared `greenlet` (`>=3.5.5`) explicitly as a direct project dependency and aligned `uv.lock`.
+
+Commits: `bfb0fcb`.
+
 ## 2026-09-23
 
 - New `postgres owner reassign`: previews and then runs native `REASSIGN OWNED`; when the source role owns shared objects such as databases or tablespaces, execution requires `--include-shared` in addition to `--yes`.
@@ -82,7 +94,7 @@ Commits: `45ef075`.
 
 ## 2026-09-21
 
-- Database management failures now report a sanitized driver reason, and a missing PostgreSQL driver is called out explicitly instead of being misreported as a connection failure.
+- Database management failures now report a sanitized driver reason, and a missing PostgreSQL driver is called out explicitly instead of being misreported as a connection failure; added `scripts/backup.sh` as a `uv run --locked` batch backup wrapper.
 - Plugin metadata is registered with supported hosts for local discovery.
 
 Commits: `daf0c39`, `a0cc5ef`.
@@ -134,9 +146,9 @@ Commits: `11cd15c`.
 
 - MySQL and PostgreSQL DSNs without a database can run instance-level operations; JSONL transfer and native backup and restore still require an explicit target database.
 - MySQL and PostgreSQL share `output_directory` and `client_image` settings; query and exec timeouts are configured separately; MySQL zero-date handling moves into MySQL settings.
-- Backup connection validation uses a database-free DSN and validates each connection once, pulls the configured Docker client, and emits sanitized diagnostics.
+- Backup connection validation uses a database-free DSN and validates each connection once, pulls the configured Docker client, and emits sanitized diagnostics; removed the default dry-run mode and `--no-dry-run` from batch backup so `backup` executes directly, and simplified archive filenames to `<connection>-<database>` (later grouped into `<connection>_<database>` directories on `2026-10-01`).
 
-Commits: `032bc5d`, `c0788f7`, `98c182a`.
+Commits: `032bc5d`, `c0788f7`, `bf7064f`, `98c182a`.
 
 ## 2026-09-01
 

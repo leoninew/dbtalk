@@ -1,8 +1,14 @@
 # 变更记录
 
-按 Git 提交日期整理。每条聚焦业务能力与行为变化，具体提交以短哈希附后；内部重构、测试调整与发布流水线不单列。当前版本 `0.42.0`，命令参数见 [数据库手册](docs/database.md)、[MySQL](docs/mysql.md)、[PostgreSQL](docs/postgres.md) 和[批量备份](docs/backup.md)。
+按 Git 提交日期整理。每条聚焦业务能力与行为变化，具体提交以短哈希附后；内部重构、测试调整与发布流水线不单列。当前版本 `0.43.1`，命令参数见 [数据库手册](docs/database.md)、[MySQL](docs/mysql.md)、[PostgreSQL](docs/postgres.md) 和[批量备份](docs/backup.md)。
 
 英文版：[RELEASE.en.md](RELEASE.en.md)。
+
+## 2026-11-17
+
+- 新增按 Git 提交日期整理的发布说明（`RELEASE.md`、`RELEASE.en.md`），并修正批量备份手册中的 `<连接名>_<数据库名>` 目录示例。
+
+对应提交：`d5f1bac`。
 
 ## 2026-11-15
 
@@ -13,15 +19,15 @@
 
 ## 2026-11-02
 
-- 新增 SQL Server 支持：`query`/`exec` 复用既有执行流程，SQL 文件按独立行 `GO` 分批，无需系统 ODBC。
+- 新增 SQL Server 支持：`query`/`exec` 复用既有执行流程（未设置数据库强制只读），SQL 文件按独立行 `GO` 分批，无需系统 ODBC。
 - 可在 SQLite、MySQL、PostgreSQL、SQL Server 之间导出导入 JSONL；SQL Server 支持显式 identity 值、按完整主键 upsert，以及导入前的类型与精度预检。
-- 明确限制：传输只处理连接默认 schema，跨 schema 外键明确失败；`datetime2(7)`、`time(7)`、`datetimeoffset` 等精度或偏移敏感类型不参与传输，`query`/`exec` 不受这些类型限制。
+- 明确限制：传输只处理连接默认 schema，跨 schema 外键明确失败；`datetime2(7)`、`time(7)`、`datetimeoffset` 及 `XML`、空间、CLR、`sql_variant` 不参与传输，`computed`、`rowversion`/`timestamp`、`generated always` 列导出拒绝且导入不接受显式值（`query`/`exec` 不受这些类型限制）；JSONL header 来源标识为 `mssql`，需使用支持该来源的版本读取。
 
 对应提交：`2341deb`。
 
 ## 2026-10-15
 
-- 新增 MySQL、PostgreSQL 的 `session list/kill`：按数据库列出客户端会话并可终止，支持可选 `--wait` 等待退出，逐目标返回 `requested`、`terminated`、`gone`、`changed`、`failed`、`timeout`、`not_attempted`。
+- 新增 MySQL、PostgreSQL 的 `session list/kill`：按数据库列出客户端会话并可终止（`kill` 需显式传 `--yes`，可按 `--id` 指定单会话或作用于当前库全部匹配会话），支持可选 `--wait` 等待退出，逐目标返回 `requested`、`terminated`、`gone`、`changed`、`failed`、`timeout`、`not_attempted`；新增必填配置 `session.poll_interval_seconds`（默认 `0.1`，可通过 `DBTALK_SESSION__POLL_INTERVAL_SECONDS` 覆盖）。
 - `schema drop --if-exists` 支持 MySQL 与 PostgreSQL；PostgreSQL 另有 `--force`，以 `WITH (FORCE)` 尝试终止目标库连接后删除。
 - 新增 CLI 生命周期日志和脱敏错误细节，`--verbose` 收敛为根命令选项（`dbtalk -v <命令>`）。
 - Agent skill 优先复用已有的 `DBTALK_DSN_*` 与密码变量，再补充缺失配置。
@@ -68,6 +74,12 @@
 
 对应提交：`26f9a20`。
 
+## 2026-09-27
+
+- 在项目元数据中显式声明直接依赖 `greenlet`（`>=3.5.5`）并同步 `uv.lock`。
+
+对应提交：`bfb0fcb`。
+
 ## 2026-09-23
 
 - 新增 `postgres owner reassign`：预览后执行原生 `REASSIGN OWNED`；源角色持有数据库、表空间等共享对象时，除 `--yes` 外还需 `--include-shared` 才执行。
@@ -82,7 +94,7 @@
 
 ## 2026-09-21
 
-- 数据库管理操作失败时返回脱敏后的驱动原因；缺少 PostgreSQL 驱动时给出明确提示，不再误报连接失败。
+- 数据库管理操作失败时返回脱敏后的驱动原因；缺少 PostgreSQL 驱动时给出明确提示，不再误报连接失败；新增 `scripts/backup.sh` 以 `uv run --locked` 调用批量备份。
 - 插件元数据注册到受支持的宿主，便于本地发现。
 
 对应提交：`daf0c39`、`a0cc5ef`。
@@ -134,9 +146,9 @@
 
 - 允许不带 database 的 MySQL、PostgreSQL DSN 执行实例级操作；JSONL 传输与原生备份还原仍要求明确目标库。
 - MySQL 与 PostgreSQL 共用 `output_directory` 与 `client_image` 配置；查询超时与执行超时分开配置；MySQL 零日期处理归入 MySQL 配置。
-- 备份连接校验使用无库 DSN 且每个连接只验证一次，按配置拉取 Docker client 并输出脱敏诊断。
+- 备份连接校验使用无库 DSN 且每个连接只验证一次，按配置拉取 Docker client 并输出脱敏诊断；移除批量备份默认 dry-run 与 `--no-dry-run`（`backup` 直接执行），归档文件名简化为 `<连接名>-<数据库名>`（后于 `2026-10-01` 改为按 `<连接名>_<数据库名>` 分目录）。
 
-对应提交：`032bc5d`、`c0788f7`、`98c182a`。
+对应提交：`032bc5d`、`c0788f7`、`bf7064f`、`98c182a`。
 
 ## 2026-09-01
 
