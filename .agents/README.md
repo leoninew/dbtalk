@@ -1,19 +1,20 @@
 # .agents/
 
-Antigravity（Gemini）的 workspace 级配置目录，随仓库提交以供团队共享。
+本目录仅存放由仓库根 `agent.json` 派生的 Codex local marketplace 清单，**不再使用 `.agents/plugins.json` 或 `.agents/skills.json`**（避免在 Antigravity 中打开仓库时与全局安装产生重复发现）。
 
 ## 文件说明
 
 | 文件 | 用途 |
 | --- | --- |
-| `plugins.json` | 向 Antigravity 注册 plugin 包路径。当前将 `plugins/dbtalk` 声明为 plugin 来源，Antigravity 启动时自动发现其中的 `plugin.json` 和 `skills/`。 |
-| `plugins/marketplace.json` | Codex 的 local marketplace 清单，与 Antigravity 无关。声明 `dbtalk` 插件的本地源路径，供 `codex plugin add` 使用。 |
+| `plugins/marketplace.json` | 由 `python scripts/agent.py sync` 派生的 Codex local marketplace 清单，声明 `dbtalk` 插件本地源指向 `./plugins/dbtalk`。禁止手工编辑。 |
 
-## 各宿主发现路径汇总
+## 四端原生发现路径汇总
 
-| 宿主 | 配置入口 |
+所有元数据统一维护在仓库根 `agent.json`，由 `scripts/agent.py sync` 确定性派生各端原生清单并由 `scripts/agent.py apply` 同步至四端原生用户目录：
+
+| 宿主 | 派生清单入口 |
 | --- | --- |
-| **Antigravity** | `.agents/plugins.json` → `plugins/dbtalk/plugin.json` + `plugins/dbtalk/skills/` |
-| **Codex** | `.agents/plugins/marketplace.json` → `plugins/dbtalk/.codex-plugin/plugin.json` |
 | **Claude Code** | `.claude-plugin/marketplace.json` → `plugins/dbtalk/.claude-plugin/plugin.json` |
-| **Grok** | 直接安装 `plugins/dbtalk`（复用 `.claude-plugin/plugin.json`） |
+| **Codex** | `.agents/plugins/marketplace.json` → `plugins/dbtalk/.codex-plugin/plugin.json` |
+| **Grok Build** | 直接安装 `plugins/dbtalk`（复用 `.claude-plugin/plugin.json`）并联接 |
+| **Antigravity (`agy`)** | `plugins/dbtalk/.antigravity-plugin/plugin.json`（经 `agy plugin install` 注册并联接） |

@@ -1,7 +1,7 @@
 {
   "name": "dbtalk-local",
   "interface": {
-    "displayName": "Personal"
+    "displayName": "dbtalk"
   },
   "plugins": [
     {
@@ -12,7 +12,10 @@
       },
       "policy": {
         "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL"
+        "authentication": "ON_INSTALL",
+        "products": [
+          "CODEX"
+        ]
       },
       "category": "Productivity"
     }

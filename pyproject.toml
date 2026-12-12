@@ -48,7 +48,7 @@ module-name = "dbtalk"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-exclude = ["scripts/install.py"]
+exclude = ["scripts/agent.py", "scripts/test_agent.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]

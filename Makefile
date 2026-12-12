@@ -51,10 +51,10 @@ deps: ## Sync locked development dependencies and install the project.
 	$(UV) sync --all-groups --locked
 
 install: ## Install the CLI and synchronize agent plugins.
-	$(UV) run --locked python scripts/install.py plugin check
+	$(UV) run --locked python scripts/agent.py check
 	$(UV) tool install --editable . --force
 	dbtalk --version
-	$(UV) run --locked python scripts/install.py plugin apply
+	$(UV) run --locked python scripts/agent.py apply
 
 check: ## Run Ruff and Mypy checks without tests; use fix=1 to fix Ruff issues.
 	$(UV_RUN) ruff format $(RUFF_FORMAT_ARGS) src tests scripts
@@ -63,6 +63,7 @@ check: ## Run Ruff and Mypy checks without tests; use fix=1 to fix Ruff issues.
 
 test: ## Run unit tests; use cov=1 to collect coverage.
 	$(UV_RUN) pytest $(TEST_COV_ARGS)
+	$(UV_RUN) pytest scripts/test_agent.py
 
 version: ## Calculate the Git-derived project version; use apply=1 to update version files.
 ifeq ($(apply),1)
