@@ -206,6 +206,8 @@ def test_cli_help_exits_zero_without_side_effects(arguments: tuple[str, ...]) ->
         [sys.executable, str(SCRIPT), *arguments],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
@@ -398,6 +400,56 @@ def test_sync_derives_all_manifests_and_isolates_plugin_mcp(tmp_path: Path) -> N
     sync.sync_manifests(manifest, dry_run=False)
     assert not legacy_mcp.exists()
     sync.check_derived_drift(manifest)
+
+
+def test_plugin_mcp_per_client_opt_out_omits_agy_mcp_config(tmp_path: Path) -> None:
+    repo = _create_sample_repo(tmp_path, include_skills=False, include_global_mcp=False)
+    agent_json_path = repo / "agent.json"
+    data = json.loads(agent_json_path.read_text(encoding="utf-8"))
+    data["plugins"][0]["mcpServers"]["demo-srv"]["overrides"]["agy"] = None
+    _write_json(agent_json_path, data)
+
+    pkg = repo / "plugins" / "demo"
+    # Pre-seed a stale mcp_config.json to verify sync removes it and check flags it
+    stale_agy_mcp = pkg / "mcp_config.json"
+    stale_agy_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
+
+    manifest = sync.load_manifest(repo)
+    with pytest.raises(sync.SyncError, match="stale or legacy file present: .*mcp_config.json"):
+        sync.check_derived_drift(manifest)
+
+    sync.sync_manifests(manifest, dry_run=False)
+    assert (pkg / ".claude-plugin" / "mcp.json").is_file()
+    assert (pkg / ".codex-plugin" / "mcp.json").is_file()
+    assert not stale_agy_mcp.exists()
+    sync.check_derived_drift(manifest)
+
+    # AGY installation matches when mcpServers is empty (since agy opted out)
+    agy_cache = tmp_path / "agy-cache" / "demo"
+    sync._stage_agy_plugin_tree(manifest.plugins[0], agy_cache)
+    assert sync._agy_installation_is_current(
+        manifest.plugins[0],
+        {"name": "demo", "path": str(agy_cache), "skills": ["demo-skill"], "mcpServers": []},
+    )
+
+    # Disabling only one of claude/grok on a plugin MCP is rejected
+    bad_grok = json.loads(agent_json_path.read_text(encoding="utf-8"))
+    bad_grok["plugins"][0]["mcpServers"]["demo-srv"]["overrides"]["grok"] = None
+    _write_json(agent_json_path, bad_grok)
+    with pytest.raises(sync.SyncError, match="cannot disable only one of 'claude' or 'grok'"):
+        sync.load_manifest(repo)
+
+    # Disabling all four clients is rejected
+    bad_all = json.loads(agent_json_path.read_text(encoding="utf-8"))
+    bad_all["plugins"][0]["mcpServers"]["demo-srv"]["overrides"] = {
+        "claude": None,
+        "codex": None,
+        "grok": None,
+        "agy": None,
+    }
+    _write_json(agent_json_path, bad_all)
+    with pytest.raises(sync.SyncError, match="disables all clients"):
+        sync.load_manifest(repo)
 
 
 # ===== 4. 客户端选择与预检顺序 =====
@@ -858,7 +910,26 @@ def test_agy_plugin_validate_staged_copy_idempotency_and_link_migration(
     assert not cache_path.exists()
     assert (repo / "skills" / "root-skill" / "SKILL.md").is_file()
 
-    # 6. Uninstall uses agy plugin uninstall <name>
+    # 6. Windows locked directory fallback syncs staged files in place and removes legacy files
+    shutil.copytree(plugin.package, cache_path)
+    (cache_path / ".mcp.json").write_text("legacy", encoding="utf-8")
+    (cache_path / "plugin.json").write_text("legacy", encoding="utf-8")
+    monkeypatch.setattr(sync.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sync, "_is_windows", lambda: True)
+
+    def locked_change(_target: Any, args: tuple[str, ...]) -> str:
+        if args[:2] == ("plugin", "install"):
+            raise sync.SyncError("rename failed: Access is denied.")
+        return ""
+
+    locked_runner = FakeRunner(inspect_handler=fake_inspect, change_handler=locked_change)
+    sync._install_agy_with_staging(plugin, target, locked_runner)
+    assert not (cache_path / ".mcp.json").exists()
+    assert not (cache_path / "plugin.json").exists()
+    assert (cache_path / ".antigravity-plugin" / "plugin.json").is_file()
+    assert sync._agy_installation_is_current(plugin, fake_inspect(target, ())[0]) is True
+
+    # 7. Uninstall uses agy plugin uninstall <name>
     plan_rm = sync.plan_plugin_removal(plugin, manifest.marketplace, target, runner)
     assert [c.arguments for c in plan_rm.commands] == [("plugin", "uninstall", "root-plugin")]
 

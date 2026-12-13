@@ -29,8 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Sync engine: agent-neutral-layout 2.2.0 (stdlib only, zero project config block).
-ENGINE_VERSION = "2.2.0"
+# Sync engine: agent-neutral-layout 2.3.0 (stdlib only, zero project config block).
+ENGINE_VERSION = "2.3.0"
 CLIENTS = ("claude", "codex", "grok", "agy")
 CLIENT_SET = frozenset(CLIENTS)
 ASSET_CHOICES = ("all", "plugin", "skill", "mcp")
@@ -131,7 +131,18 @@ STALE_MARKETPLACE_PATTERNS = (
 )
 
 
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def configure_logging() -> None:
+    _configure_stdio_utf8()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -162,6 +173,21 @@ class McpServerSpec:
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    disabled_clients: frozenset[str] = field(default_factory=frozenset)
+
+
+def mcp_enabled_for_client(spec: McpServerSpec, client: str) -> bool:
+    return client not in spec.disabled_clients
+
+
+def plugin_mcp_servers_for_client(
+    plugin: PluginSpec, client: str
+) -> dict[str, McpServerSpec]:
+    return {
+        name: srv
+        for name, srv in plugin.mcp_servers.items()
+        if mcp_enabled_for_client(srv, client)
+    }
 
 
 @dataclass(frozen=True)
@@ -341,7 +367,9 @@ def _parse_string_dict(raw: Any, field_name: str) -> dict[str, str]:
     return result
 
 
-def parse_mcp_servers(raw: Any, field_name: str) -> dict[str, McpServerSpec]:
+def parse_mcp_servers(
+    raw: Any, field_name: str, *, for_plugin: bool = False
+) -> dict[str, McpServerSpec]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -372,6 +400,7 @@ def parse_mcp_servers(raw: Any, field_name: str) -> dict[str, McpServerSpec]:
 
         overrides_raw = entry.get("overrides")
         overrides: dict[str, dict[str, Any]] = {}
+        disabled_clients: set[str] = set()
         if overrides_raw is not None:
             if not isinstance(overrides_raw, dict):
                 raise SyncError(f"{field_name}.{name}.overrides must be a JSON object")
@@ -381,9 +410,12 @@ def parse_mcp_servers(raw: Any, field_name: str) -> dict[str, McpServerSpec]:
                         f"{field_name}.{name}.overrides has invalid client '{client_key}'; "
                         f"allowed: {', '.join(CLIENTS)}"
                     )
+                if client_override is None:
+                    disabled_clients.add(client_key)
+                    continue
                 if not isinstance(client_override, dict):
                     raise SyncError(
-                        f"{field_name}.{name}.overrides.{client_key} must be a JSON object"
+                        f"{field_name}.{name}.overrides.{client_key} must be a JSON object or null"
                     )
                 if client_key == "agy":
                     bad_agy = sorted(k for k in client_override if k in CODEX_ONLY_MCP_KEYS)
@@ -393,6 +425,16 @@ def parse_mcp_servers(raw: Any, field_name: str) -> dict[str, McpServerSpec]:
                             f"fields: {', '.join(bad_agy)}"
                         )
                 overrides[client_key] = dict(client_override)
+
+        if disabled_clients == CLIENT_SET:
+            raise SyncError(
+                f"{field_name}.{name}.overrides disables all clients; at least one client must remain enabled"
+            )
+        if for_plugin and (("claude" in disabled_clients) != ("grok" in disabled_clients)):
+            raise SyncError(
+                f"{field_name}.{name}.overrides cannot disable only one of 'claude' or 'grok' "
+                "for plugin MCP servers because both share .claude-plugin/mcp.json"
+            )
 
         if has_command:
             if "headers" in entry:
@@ -409,6 +451,7 @@ def parse_mcp_servers(raw: Any, field_name: str) -> dict[str, McpServerSpec]:
                 args=tuple(raw_args),
                 env=env,
                 overrides=overrides,
+                disabled_clients=frozenset(disabled_clients),
             )
         else:
             if "args" in entry or "env" in entry:
@@ -432,6 +475,7 @@ def parse_mcp_servers(raw: Any, field_name: str) -> dict[str, McpServerSpec]:
                 url=url,
                 headers=headers,
                 overrides=overrides,
+                disabled_clients=frozenset(disabled_clients),
             )
     return servers
 
@@ -577,7 +621,9 @@ def load_manifest(repo_root: Path) -> AgentManifest:
         codex_interface = raw_plugin.get("codexInterface")
         if codex_interface is not None and not isinstance(codex_interface, dict):
             raise SyncError(f"{prefix}.codexInterface must be a JSON object")
-        plugin_mcps = parse_mcp_servers(raw_plugin.get("mcpServers"), f"{prefix}.mcpServers")
+        plugin_mcps = parse_mcp_servers(
+            raw_plugin.get("mcpServers"), f"{prefix}.mcpServers", for_plugin=True
+        )
         for mcp_name in plugin_mcps:
             if mcp_name in plugin_mcp_names:
                 raise SyncError(
@@ -757,7 +803,9 @@ def render_derived_files(manifest: AgentManifest) -> tuple[dict[Path, bytes], li
 
     for plugin in manifest.plugins:
         pkg = plugin.package
-        has_mcp = bool(plugin.mcp_servers)
+        claude_mcps = plugin_mcp_servers_for_client(plugin, "claude")
+        codex_mcps = plugin_mcp_servers_for_client(plugin, "codex")
+        agy_mcps = plugin_mcp_servers_for_client(plugin, "agy")
 
         claude_manifest: dict[str, Any] = {
             "name": plugin.name,
@@ -774,7 +822,7 @@ def render_derived_files(manifest: AgentManifest) -> tuple[dict[Path, bytes], li
             claude_manifest["license"] = plugin.license
         if plugin.keywords:
             claude_manifest["keywords"] = list(plugin.keywords)
-        if has_mcp:
+        if claude_mcps:
             claude_manifest["mcpServers"] = "./.claude-plugin/mcp.json"
         expected[pkg / ".claude-plugin" / "plugin.json"] = format_json(claude_manifest)
 
@@ -792,7 +840,7 @@ def render_derived_files(manifest: AgentManifest) -> tuple[dict[Path, bytes], li
         if plugin.keywords:
             codex_manifest["keywords"] = list(plugin.keywords)
         codex_manifest["skills"] = "./skills/"
-        if has_mcp:
+        if codex_mcps:
             codex_manifest["mcpServers"] = "./.codex-plugin/mcp.json"
         if plugin.codex_interface is not None:
             codex_manifest["interface"] = plugin.codex_interface
@@ -823,33 +871,41 @@ def render_derived_files(manifest: AgentManifest) -> tuple[dict[Path, bytes], li
         # Legacy root files that conflict with standardized layout / AGY --strict
         stale_candidates.extend([pkg / ".mcp.json", pkg / "plugin.json"])
 
-        if has_mcp:
+        if claude_mcps:
             expected[claude_mcp_path] = format_json(
                 {
                     "mcpServers": {
                         srv_name: render_mcp_entry_for_client(srv, "claude")
-                        for srv_name, srv in plugin.mcp_servers.items()
-                    }
-                }
-            )
-            expected[codex_mcp_path] = format_json(
-                {
-                    "mcpServers": {
-                        srv_name: render_mcp_entry_for_client(srv, "codex")
-                        for srv_name, srv in plugin.mcp_servers.items()
-                    }
-                }
-            )
-            expected[agy_mcp_path] = format_json(
-                {
-                    "mcpServers": {
-                        srv_name: render_mcp_entry_for_client(srv, "agy")
-                        for srv_name, srv in plugin.mcp_servers.items()
+                        for srv_name, srv in claude_mcps.items()
                     }
                 }
             )
         else:
-            stale_candidates.extend([claude_mcp_path, codex_mcp_path, agy_mcp_path])
+            stale_candidates.append(claude_mcp_path)
+
+        if codex_mcps:
+            expected[codex_mcp_path] = format_json(
+                {
+                    "mcpServers": {
+                        srv_name: render_mcp_entry_for_client(srv, "codex")
+                        for srv_name, srv in codex_mcps.items()
+                    }
+                }
+            )
+        else:
+            stale_candidates.append(codex_mcp_path)
+
+        if agy_mcps:
+            expected[agy_mcp_path] = format_json(
+                {
+                    "mcpServers": {
+                        srv_name: render_mcp_entry_for_client(srv, "agy")
+                        for srv_name, srv in agy_mcps.items()
+                    }
+                }
+            )
+        else:
+            stale_candidates.append(agy_mcp_path)
 
     # Deduplicate stale candidates and ensure we never mark an expected path as stale
     expected_keys = {normalize_path_key(p) for p in expected}
@@ -1095,6 +1151,10 @@ def _retry_on_permission_error(operation: Callable[[], Any], description: str) -
             time.sleep(0.15 * (attempt + 1))
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _normalize_reported_path(value: object) -> Path | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -1246,7 +1306,8 @@ def _agy_installation_is_current(
     if not set(plugin.skill_names).issubset(reported_skills):
         return False
     reported_mcps = set(record.get("mcpServers") or ())
-    if not set(plugin.mcp_servers).issubset(reported_mcps):
+    expected_agy_mcps = set(plugin_mcp_servers_for_client(plugin, "agy"))
+    if not expected_agy_mcps.issubset(reported_mcps):
         return False
     expected = _read_agy_tree_snapshot(plugin.package, _collect_agy_plugin_files(plugin.package))
     actual = _read_agy_tree_snapshot(installed_path)
@@ -1770,6 +1831,55 @@ def list_plugin(
     return Outcome(target.name, state, selector)
 
 
+def _sync_directory_in_place(source: Path, destination: Path) -> None:
+    """Sync regular files from ``source`` into an existing locked ``destination`` directory."""
+    if _is_link_or_junction(destination) or not destination.is_dir():
+        raise SyncError(f"cannot in-place sync non-directory destination: {destination}")
+
+    expected: dict[str, Path] = {}
+    for current_root, dirnames, filenames in os.walk(source, followlinks=False):
+        current = Path(current_root)
+        dirnames[:] = sorted(dirnames)
+        for filename in sorted(filenames):
+            src = current / filename
+            if src.is_file():
+                expected[src.relative_to(source).as_posix()] = src
+
+    for rel, src in expected.items():
+        dest = destination / Path(*rel.split("/"))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src_bytes = src.read_bytes()
+        if dest.is_file() and dest.read_bytes() == src_bytes:
+            continue
+        tmp_dest = dest.parent / f".{dest.name}.tmp-{uuid.uuid4().hex}"
+        try:
+            shutil.copy2(src, tmp_dest)
+            _retry_on_permission_error(
+                lambda s=tmp_dest, d=dest: s.replace(d),  # type: ignore[misc]
+                f"updating plugin file {dest}",
+            )
+        finally:
+            tmp_dest.unlink(missing_ok=True)
+
+    for current_root, dirnames, filenames in os.walk(destination, topdown=False, followlinks=False):
+        current = Path(current_root)
+        for filename in filenames:
+            path = current / filename
+            rel = path.relative_to(destination).as_posix()
+            if rel not in expected:
+                _retry_on_permission_error(
+                    lambda p=path: p.unlink(missing_ok=True),  # type: ignore[misc]
+                    f"removing stale plugin file {path}",
+                )
+        for dirname in dirnames:
+            dirpath = current / dirname
+            try:
+                if not any(dirpath.iterdir()):
+                    dirpath.rmdir()
+            except OSError:
+                pass
+
+
 def _install_agy_with_staging(
     plugin: PluginSpec, target: ClientTarget, runner: CommandRunner
 ) -> None:
@@ -1778,11 +1888,12 @@ def _install_agy_with_staging(
         "name",
         plugin.name,
     )
+    reported_path = (
+        _normalize_reported_path(installed.get("path")) if installed is not None else None
+    )
     candidates: list[Path] = []
-    if installed is not None:
-        reported_path = _normalize_reported_path(installed.get("path"))
-        if reported_path is not None:
-            candidates.append(reported_path)
+    if reported_path is not None:
+        candidates.append(reported_path)
     default_path = client_home("agy") / "plugins" / plugin.name
     if not any(same_path(existing, default_path) for existing in candidates):
         candidates.append(default_path)
@@ -1796,19 +1907,35 @@ def _install_agy_with_staging(
             _remove_link_or_junction(candidate)
 
     with tempfile.TemporaryDirectory(prefix=f"agy-stage-{plugin.name}-") as tmp_dir:
-        _stage_agy_plugin_tree(plugin, Path(tmp_dir))
+        stage_path = Path(tmp_dir)
+        _stage_agy_plugin_tree(plugin, stage_path)
         for attempt in range(WINDOWS_LOCK_RETRIES):
             try:
                 runner.change(target, ("plugin", "install", tmp_dir))
                 return
             except SyncError as error:
                 detail = str(error).lower()
-                is_transient_lock = os.name == "nt" and (
+                is_transient_lock = _is_windows() and (
                     "access is denied" in detail or "being used by another process" in detail
                 )
-                if not is_transient_lock or attempt == WINDOWS_LOCK_RETRIES - 1:
+                if not is_transient_lock:
                     raise
-                time.sleep(0.25 * (attempt + 1))
+                if attempt < WINDOWS_LOCK_RETRIES - 1:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                if (
+                    reported_path is not None
+                    and reported_path.is_dir()
+                    and not _is_link_or_junction(reported_path)
+                ):
+                    logging.warning(
+                        "client=agy plugin=%s action=in-place-sync-fallback path=%s",
+                        plugin.name,
+                        reported_path,
+                    )
+                    _sync_directory_in_place(stage_path, reported_path)
+                    return
+                raise
 
 
 def verify_plugin(
@@ -1886,9 +2013,10 @@ def verify_plugin(
                     f"agy plugin {plugin.name} did not load skills: "
                     f"{', '.join(missing_skills)}"
                 )
-            if plugin.mcp_servers:
+            expected_agy_mcps = set(plugin_mcp_servers_for_client(plugin, "agy"))
+            if expected_agy_mcps:
                 reported_mcps = set(record.get("mcpServers") or ())
-                missing_mcps = sorted(set(plugin.mcp_servers) - reported_mcps)
+                missing_mcps = sorted(expected_agy_mcps - reported_mcps)
                 if missing_mcps:
                     raise SyncError(
                         f"agy plugin {plugin.name} did not load MCP servers: "
@@ -2241,6 +2369,9 @@ def _grok_user_mcp_record(
 def list_global_mcp(
     spec: McpServerSpec, target: ClientTarget, runner: CommandRunner
 ) -> Outcome:
+    if not mcp_enabled_for_client(spec, target.name):
+        logging.info("client=%s mcp=%s action=list state=disabled", target.name, spec.name)
+        return Outcome(target.name, "skipped", f"mcp {spec.name} disabled for {target.name}")
     if target.name == "claude":
         servers = _read_optional_mcp_servers_map(claude_user_json_path())
         found = spec.name in servers
@@ -2262,6 +2393,8 @@ def list_global_mcp(
 def plan_global_mcp_apply(
     spec: McpServerSpec, target: ClientTarget, runner: CommandRunner
 ) -> ClientPlan:
+    if not mcp_enabled_for_client(spec, target.name):
+        return ClientPlan(target.name, (), (), spec.name)
     if target.name == "claude":
         existing_map = _read_optional_mcp_servers_map(claude_user_json_path())
         existing = existing_map.get(spec.name)
