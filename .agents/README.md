@@ -16,5 +16,5 @@
 | --- | --- |
 | **Claude Code** | `.claude-plugin/marketplace.json` → `plugins/dbtalk/.claude-plugin/plugin.json` |
 | **Codex** | `.agents/plugins/marketplace.json` → `plugins/dbtalk/.codex-plugin/plugin.json` |
-| **Grok Build** | 直接安装 `plugins/dbtalk`（复用 `.claude-plugin/plugin.json`）并联接 |
-| **Antigravity (`agy`)** | `plugins/dbtalk/.antigravity-plugin/plugin.json`（经 `agy plugin install` 注册并联接） |
+| **Grok Build** | 直接安装 `plugins/dbtalk`（复用 `.claude-plugin/plugin.json`，按快照判幂等） |
+| **Antigravity (`agy`)** | `plugins/dbtalk/.antigravity-plugin/plugin.json`（纯净暂存后经 `agy plugin install` 落盘实目录） |

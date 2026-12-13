@@ -4,6 +4,7 @@ import importlib.util
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -520,10 +521,23 @@ def test_multi_plugin_deduplicates_marketplace_add(tmp_path: Path) -> None:
 # ===== 5. 四端 Plugin 精准规划、执行与卸载 =====
 
 
-def test_claude_plugin_exact_match_and_uninstall(tmp_path: Path) -> None:
+def _create_test_link(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_claude_plugin_exact_match_idempotency_and_stale_refresh(tmp_path: Path) -> None:
     repo = _create_sample_repo(tmp_path, include_skills=False, include_global_mcp=False)
     manifest = sync.load_manifest(repo)
     sync.sync_manifests(manifest, dry_run=False)
+    plugin = manifest.plugins[0]
     target = sync.ClientTarget("claude", ("/bin/claude",))
 
     # Prefix-similar plugin 'demo-extra@demo-local' must NOT match 'demo@demo-local'
@@ -535,36 +549,51 @@ def test_claude_plugin_exact_match_and_uninstall(tmp_path: Path) -> None:
             ("claude", ("plugin", "list", "--json")): [{"id": "demo-extra@demo-local"}],
         }
     )
-    plan = sync.plan_claude_plugin(manifest.plugins[0], manifest.marketplace, target, runner)
+    plan = sync.plan_claude_plugin(plugin, manifest.marketplace, target, runner)
     assert [c.arguments for c in plan.commands] == [
         ("plugin", "install", "demo@demo-local", "--scope", "user")
     ]
 
-    # Exact match switches to update
-    runner_update = FakeRunner(
+    # Exact match with identical cached real directory -> idempotent no-op
+    cache_dir = tmp_path / "claude-cache" / "demo" / "0.1.0"
+    shutil.copytree(plugin.package, cache_dir)
+    runner_current = FakeRunner(
         inspect_handler={
             ("claude", ("plugin", "marketplace", "list", "--json")): [
                 {"name": "demo-local", "path": str(repo)}
             ],
-            ("claude", ("plugin", "list", "--json")): [{"id": "demo@demo-local"}],
+            ("claude", ("plugin", "list", "--json")): [
+                {"id": "demo@demo-local", "version": "0.1.0", "installPath": str(cache_dir)}
+            ],
         }
     )
-    plan_u = sync.plan_claude_plugin(manifest.plugins[0], manifest.marketplace, target, runner_update)
-    assert [c.arguments for c in plan_u.commands] == [
-        ("plugin", "update", "demo@demo-local", "--scope", "user")
+    plan_noop = sync.plan_claude_plugin(plugin, manifest.marketplace, target, runner_current)
+    assert plan_noop.commands == ()
+
+    # Same version but stale cached skill -> forces uninstall + install refresh
+    (cache_dir / "skills" / "demo-skill" / "SKILL.md").write_text("stale", encoding="utf-8")
+    plan_refresh = sync.plan_claude_plugin(plugin, manifest.marketplace, target, runner_current)
+    assert [c.arguments for c in plan_refresh.commands] == [
+        ("plugin", "uninstall", "demo@demo-local", "--scope", "user"),
+        ("plugin", "install", "demo@demo-local", "--scope", "user"),
     ]
 
     # Uninstall does not delete marketplace
-    plan_r = sync.plan_plugin_removal(manifest.plugins[0], manifest.marketplace, target, runner_update)
+    plan_r = sync.plan_plugin_removal(plugin, manifest.marketplace, target, runner_current)
     assert [c.arguments for c in plan_r.commands] == [
         ("plugin", "uninstall", "demo@demo-local", "--scope", "user")
     ]
 
 
-def test_codex_stale_marketplace_heals_only_on_apply(tmp_path: Path) -> None:
+def test_codex_stale_marketplace_heals_only_on_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setattr(sync.Path, "home", classmethod(lambda _cls: home))
     repo = _create_sample_repo(tmp_path, include_skills=False, include_global_mcp=False)
     manifest = sync.load_manifest(repo)
     sync.sync_manifests(manifest, dry_run=False)
+    plugin = manifest.plugins[0]
     target = sync.ClientTarget("codex", ("/bin/codex",))
 
     stale_error = (
@@ -586,7 +615,7 @@ def test_codex_stale_marketplace_heals_only_on_apply(tmp_path: Path) -> None:
     runner_ro = FakeRunner(inspect_handler=inspect_fn)
     with pytest.raises(sync.SyncError, match="codex plugin marketplace remove 'old-gone-local'"):
         sync.plan_codex_plugin(
-            manifest.plugins[0], manifest.marketplace, target, runner_ro, allow_heal=False
+            plugin, manifest.marketplace, target, runner_ro, allow_heal=False
         )
     assert runner_ro.change_calls == []
 
@@ -594,7 +623,7 @@ def test_codex_stale_marketplace_heals_only_on_apply(tmp_path: Path) -> None:
     attempts["list"] = 0
     runner_rw = FakeRunner(inspect_handler=inspect_fn)
     plan = sync.plan_codex_plugin(
-        manifest.plugins[0], manifest.marketplace, target, runner_rw, allow_heal=True
+        plugin, manifest.marketplace, target, runner_rw, allow_heal=True
     )
     assert runner_rw.change_calls == [
         ("codex", ("plugin", "marketplace", "remove", "old-gone-local", "--json"))
@@ -603,6 +632,26 @@ def test_codex_stale_marketplace_heals_only_on_apply(tmp_path: Path) -> None:
         ("plugin", "marketplace", "add", str(repo), "--json"),
         ("plugin", "add", "demo@demo-local", "--json"),
     ]
+
+    # When Codex cache matches source -> idempotent no-op
+    codex_cache = home / ".codex" / "plugins" / "cache" / "demo-local" / "demo" / "0.1.0"
+    shutil.copytree(plugin.package, codex_cache)
+    runner_current = FakeRunner(
+        inspect_handler={
+            ("codex", ("plugin", "marketplace", "list", "--json")): {
+                "marketplaces": [{"name": "demo-local", "root": str(repo)}]
+            },
+            ("codex", ("plugin", "list", "--marketplace", "demo-local", "--json")): {
+                "installed": [
+                    {"name": "demo", "marketplaceName": "demo-local", "version": "0.1.0"}
+                ]
+            },
+        }
+    )
+    plan_noop = sync.plan_codex_plugin(
+        plugin, manifest.marketplace, target, runner_current, allow_heal=False
+    )
+    assert plan_noop.commands == ()
 
     # Also recognizes Codex CLI's bulleted backtick stale-marketplace format
     backtick_error = (
@@ -628,21 +677,45 @@ def test_grok_plugin_uses_source_not_cache_path(tmp_path: Path) -> None:
         ("plugin", "install", str(plugin.package), "--trust")
     ]
 
-    # Same source -> update (even though path is inside ~/.grok/installed-plugins)
-    plan_same = sync.plan_grok_plugin(
+    # Same source with up-to-date real directory cache -> idempotent no-op
+    grok_cache = tmp_path / ".grok" / "installed-plugins" / "hash123"
+    shutil.copytree(plugin.package, grok_cache)
+    plan_current = sync.plan_grok_plugin(
         plugin,
         target,
         FakeRunner(
             inspect_handler=lambda _t, _a: [
                 {
                     "name": "demo",
+                    "version": "0.1.0",
                     "source": str(plugin.package),
-                    "path": str(tmp_path / ".grok" / "installed-plugins" / "hash123"),
+                    "path": str(grok_cache),
                 }
             ]
         ),
     )
-    assert [c.arguments for c in plan_same.commands] == [("plugin", "update", "demo")]
+    assert plan_current.commands == ()
+
+    # Same source but stale cache content -> uninstall --confirm then install --trust
+    (grok_cache / "skills" / "demo-skill" / "SKILL.md").write_text("stale", encoding="utf-8")
+    plan_stale = sync.plan_grok_plugin(
+        plugin,
+        target,
+        FakeRunner(
+            inspect_handler=lambda _t, _a: [
+                {
+                    "name": "demo",
+                    "version": "0.1.0",
+                    "source": str(plugin.package),
+                    "path": str(grok_cache),
+                }
+            ]
+        ),
+    )
+    assert [c.arguments for c in plan_stale.commands] == [
+        ("plugin", "uninstall", "demo", "--confirm"),
+        ("plugin", "install", str(plugin.package), "--trust"),
+    ]
 
     # Different source -> uninstall --confirm then install --trust
     plan_diff = sync.plan_grok_plugin(
@@ -672,70 +745,121 @@ def test_grok_plugin_uses_source_not_cache_path(tmp_path: Path) -> None:
         )
 
 
-def test_agy_plugin_validate_idempotent_link_and_root_staging(
+def test_agy_plugin_validate_staged_copy_idempotency_and_link_migration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setattr(sync.Path, "home", classmethod(lambda _cls: home))
     repo = _create_sample_repo(tmp_path, root_as_plugin=True, include_skills=False, include_global_mcp=False)
     (repo / ".git").mkdir()
+    (repo / "AGENTS.md").write_text("# Workspace only\n", encoding="utf-8")
+    (repo / "skills" / "root-skill" / "__pycache__").mkdir(parents=True)
+    (repo / "skills" / "root-skill" / "__pycache__" / "junk.pyc").write_bytes(b"pyc")
+    (repo / "skills" / "root-skill" / ".DS_Store").write_bytes(b"ds")
+
     manifest = sync.load_manifest(repo)
     sync.sync_manifests(manifest, dry_run=False)
     plugin = manifest.plugins[0]
     target = sync.ClientTarget("agy", ("/bin/agy",))
+    cache_path = home / ".gemini" / "config" / "plugins" / "root-plugin"
 
-    # Already installed and linked -> validate runs, commands empty (no-op)
-    monkeypatch.setattr(sync, "directory_is_linked_to", lambda cache, pkg: cache == "/linked/root-plugin")
-    runner_linked = FakeRunner(
-        inspect_handler=lambda _t, _a: [{"name": "root-plugin", "path": "/linked/root-plugin"}]
-    )
-    plan_noop = sync.plan_agy_plugin(plugin, target, runner_linked)
-    assert runner_linked.change_calls == [
-        ("agy", ("plugin", "validate", str(plugin.package)))
-    ]
-    assert plan_noop.commands == ()
-
-    # Not linked + repo root with .git -> needs_staging=True; staging contains ONLY manifest
-    staged_snapshot: dict[str, list[str]] = {}
-    linked_targets: list[tuple[Path, Path]] = []
+    staged_validate_files: list[str] = []
+    staged_install_files: list[str] = []
+    installed_state = {"present": False}
 
     def fake_change(_target: Any, args: tuple[str, ...]) -> str:
-        if args[:2] == ("plugin", "install"):
+        if args[:2] == ("plugin", "validate"):
             stage_root = Path(args[2])
-            staged_snapshot["files"] = sorted(
+            staged_validate_files[:] = sorted(
                 p.relative_to(stage_root).as_posix()
                 for p in stage_root.rglob("*")
                 if p.is_file()
             )
+        elif args[:2] == ("plugin", "install"):
+            stage_root = Path(args[2])
+            staged_install_files[:] = sorted(
+                p.relative_to(stage_root).as_posix()
+                for p in stage_root.rglob("*")
+                if p.is_file()
+            )
+            if cache_path.exists():
+                shutil.rmtree(cache_path)
+            shutil.copytree(stage_root, cache_path)
+            installed_state["present"] = True
         return ""
 
-    cache_path = str(tmp_path / "agy-cache" / "root-plugin")
-    state = {"linked": False}
+    def fake_inspect(_target: Any, _args: tuple[str, ...]) -> list[dict[str, Any]]:
+        if not installed_state["present"]:
+            return []
+        return [
+            {
+                "name": "root-plugin",
+                "path": str(cache_path),
+                "skills": ["root-skill"],
+                "mcpServers": ["root-srv"],
+            }
+        ]
 
-    def fake_link(link: Path, dest: Path) -> None:
-        linked_targets.append((link, dest))
-        state["linked"] = True
+    runner = FakeRunner(inspect_handler=fake_inspect, change_handler=fake_change)
 
-    monkeypatch.setattr(sync, "link_directory", fake_link)
-    monkeypatch.setattr(sync, "directory_is_linked_to", lambda _c, _p: state["linked"])
-
-    runner_stage = FakeRunner(
-        inspect_handler=lambda _t, _a: [
-            {"name": "root-plugin", "path": cache_path, "skills": ["root-skill"], "mcpServers": ["root-srv"]}
-        ],
-        change_handler=fake_change,
-    )
-    plan_stage = sync.plan_agy_plugin(plugin, target, runner_stage)
-    assert plan_stage.needs_staging is True
+    # 1. Fresh install stages ONLY clean AGY plugin files (excludes .git, AGENTS.md, .claude-plugin, __pycache__, .DS_Store)
+    plan_fresh = sync.plan_agy_plugin(plugin, target, runner)
+    assert plan_fresh.needs_staging is True
+    assert len(plan_fresh.commands) == 1
+    expected_files = [
+        ".antigravity-plugin/plugin.json",
+        "mcp_config.json",
+        "skills/root-skill/SKILL.md",
+    ]
+    assert staged_validate_files == expected_files
 
     outcomes: list[Any] = []
     failed = sync.execute_plugin_apply(
-        plugin, manifest.marketplace, target, plan_stage, runner_stage, outcomes
+        plugin, manifest.marketplace, target, plan_fresh, runner, outcomes
     )
     assert failed is False
-    assert staged_snapshot["files"] == [".antigravity-plugin/plugin.json"]
-    assert linked_targets == [(Path(cache_path), plugin.package)]
+    assert staged_install_files == expected_files
+    assert cache_path.is_dir() and not sync._is_link_or_junction(cache_path)
 
-    # Uninstall uses agy plugin uninstall <name>
-    plan_rm = sync.plan_plugin_removal(plugin, manifest.marketplace, target, runner_stage)
+    # 2. Second plan is an idempotent no-op when real directory matches source
+    plan_noop = sync.plan_agy_plugin(plugin, target, runner)
+    assert plan_noop.commands == ()
+
+    # 3. Editing a skill file triggers refresh
+    skill_md = repo / "skills" / "root-skill" / "SKILL.md"
+    skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\nUpdated.\n", encoding="utf-8")
+    plan_refresh = sync.plan_agy_plugin(plugin, target, runner)
+    assert len(plan_refresh.commands) == 1
+    assert "refresh staged plugin" in plan_refresh.commands[0].label
+    assert sync.execute_plugin_apply(
+        plugin, manifest.marketplace, target, plan_refresh, runner, outcomes
+    ) is False
+    assert "Updated." in (cache_path / "skills" / "root-skill" / "SKILL.md").read_text(encoding="utf-8")
+
+    # 4. Legacy linked cache (NTFS junction on Windows or symlink on POSIX) is detected and safely replaced
+    shutil.rmtree(cache_path)
+    _create_test_link(cache_path, plugin.package)
+    assert sync._is_link_or_junction(cache_path) is True
+    plan_migrate = sync.plan_agy_plugin(plugin, target, runner)
+    assert len(plan_migrate.commands) == 1
+    assert "replace linked cache" in plan_migrate.commands[0].label
+    assert sync.execute_plugin_apply(
+        plugin, manifest.marketplace, target, plan_migrate, runner, outcomes
+    ) is False
+    assert cache_path.is_dir() and not sync._is_link_or_junction(cache_path)
+    assert (repo / "skills" / "root-skill" / "SKILL.md").is_file()
+
+    # 5. verify_plugin rejects a linked AGY directory (e.g. legacy symlink or NTFS junction)
+    shutil.rmtree(cache_path)
+    _create_test_link(cache_path, plugin.package)
+    with pytest.raises(sync.SyncError, match="must be installed as a real directory"):
+        sync.verify_plugin(plugin, manifest.marketplace, target, plan_migrate, runner, expect_present=True)
+    sync._remove_link_or_junction(cache_path)
+    assert not cache_path.exists()
+    assert (repo / "skills" / "root-skill" / "SKILL.md").is_file()
+
+    # 6. Uninstall uses agy plugin uninstall <name>
+    plan_rm = sync.plan_plugin_removal(plugin, manifest.marketplace, target, runner)
     assert [c.arguments for c in plan_rm.commands] == [("plugin", "uninstall", "root-plugin")]
 
 

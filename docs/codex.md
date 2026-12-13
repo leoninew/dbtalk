@@ -34,7 +34,7 @@ Agent 先通过 `--help` 确认参数，连接只使用 `--dsn-env NAME`：
 
 ## 本地安装与发布
 
-在项目根目录运行 `make install` 会严格依次执行零漂移预检（`scripts/agent.py check`）、`uv tool install --editable . --force`、`dbtalk --version` 与四端同步（`scripts/agent.py apply`）。同步通过本机已安装的 Claude Code、Codex、Grok Build 与 Antigravity (`agy`) 原生 plugin CLI 完成：Claude 与 Codex 使用本地市场 `dbtalk-local`；Grok 与 Antigravity 直接安装 `plugins/dbtalk` 并建立实时目录联接。自动模式跳过缺失的部分宿主，四端均缺失时在 CLI 安装和任何写操作前失败。`python scripts/agent.py apply --dry-run` 可零写入预览计划；可使用 `--claude` / `--codex` / `--grok` / `--agy` 选择宿主，或使用 `--strict` 要求四端均可用。修改 `agent.json` 后运行 `python scripts/agent.py sync` 派生原生清单，禁止手工编辑派生文件。
+在项目根目录运行 `make install` 会严格依次执行零漂移预检（`scripts/agent.py check`）、`uv tool install --editable . --force`、`dbtalk --version` 与四端同步（`scripts/agent.py apply`）。同步通过本机已安装的 Claude Code、Codex、Grok Build 与 Antigravity (`agy`) 原生 plugin CLI 完成：Claude 与 Codex 使用本地市场 `dbtalk-local`；Grok 与 Antigravity 直接安装 `plugins/dbtalk` 并按资产快照实现跨平台幂等刷新（四端均不自建目录联接）。自动模式跳过缺失的部分宿主，四端均缺失时在 CLI 安装和任何写操作前失败。`python scripts/agent.py apply --dry-run` 可零写入预览计划；可使用 `--claude` / `--codex` / `--grok` / `--agy` 选择宿主，或使用 `--strict` 要求四端均可用。修改 `agent.json` 后运行 `python scripts/agent.py sync` 派生原生清单，禁止手工编辑派生文件。
 
 `scripts/agent.py` 提供 `sync`、`check`、`list`、`apply`、`remove` 子命令（默认处理 `agent.json` 中已声明的全部资产类型，亦可显式传 `plugin`/`skill`/`mcp`）；无参数或 `--help` 显示帮助。
 

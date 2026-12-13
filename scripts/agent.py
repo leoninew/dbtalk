@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,8 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Sync engine: agent-neutral-layout 2.0.0 (stdlib only, zero project config block).
-ENGINE_VERSION = "2.0.0"
+# Sync engine: agent-neutral-layout 2.2.0 (stdlib only, zero project config block).
+ENGINE_VERSION = "2.2.0"
 CLIENTS = ("claude", "codex", "grok", "agy")
 CLIENT_SET = frozenset(CLIENTS)
 ASSET_CHOICES = ("all", "plugin", "skill", "mcp")
@@ -70,7 +71,51 @@ COMMON_MCP_KEYS = COMMON_STDIO_MCP_KEYS | COMMON_HTTP_MCP_KEYS
 ALLOWED_TOP_LEVEL_KEYS = frozenset(
     {"schemaVersion", "marketplace", "plugins", "skills", "mcpServers"}
 )
-STAGING_TRIGGER_ENTRIES = (".git", ".venv", "node_modules")
+CLIENT_PLUGIN_ROOT_FILES: dict[str, tuple[Path, ...]] = {
+    "claude": (
+        Path(".claude-plugin") / "plugin.json",
+        Path(".claude-plugin") / "mcp.json",
+        Path("hooks.json"),
+    ),
+    "codex": (
+        Path(".codex-plugin") / "plugin.json",
+        Path(".codex-plugin") / "mcp.json",
+        Path("hooks.json"),
+    ),
+    "grok": (
+        Path(".claude-plugin") / "plugin.json",
+        Path(".claude-plugin") / "mcp.json",
+        Path("hooks.json"),
+    ),
+    "agy": (
+        Path(".antigravity-plugin") / "plugin.json",
+        Path("hooks.json"),
+        Path("mcp_config.json"),
+    ),
+}
+CLIENT_PLUGIN_ROOT_DIRS = (
+    "skills",
+    "rules",
+    "agents",
+    "hooks",
+    "assets",
+    "sidecars",
+)
+AGY_PLUGIN_ROOT_FILES = CLIENT_PLUGIN_ROOT_FILES["agy"]
+AGY_PLUGIN_ROOT_DIRS = CLIENT_PLUGIN_ROOT_DIRS
+IGNORED_PACKAGE_DIRS = frozenset(
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".git",
+        ".venv",
+        "node_modules",
+    }
+)
+IGNORED_PACKAGE_FILES = frozenset({".DS_Store", "Thumbs.db"})
+IGNORED_PACKAGE_SUFFIXES = frozenset({".pyc", ".pyo"})
 STALE_MARKETPLACE_MARKER = "marketplace root does not contain a supported manifest"
 STALE_MARKETPLACE_PATTERNS = (
     re.compile(r"-\s+`([^`]+)`\s+at\s+.*?:\s*marketplace root", re.IGNORECASE),
@@ -1050,62 +1095,247 @@ def _retry_on_permission_error(operation: Callable[[], Any], description: str) -
             time.sleep(0.15 * (attempt + 1))
 
 
-def directory_is_linked_to(cache: object, target: Path) -> bool:
-    if not isinstance(cache, str) or not cache.strip():
-        return False
-    text = cache[4:] if cache.startswith("\\\\?\\") else cache
-    path = Path(text)
+def _normalize_reported_path(value: object) -> Path | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value[4:] if value.startswith("\\\\?\\") else value
+    return Path(text)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if bool(is_junction()):
+                return True
+        except OSError:
+            pass
     try:
-        return path.exists() and same_path(path.resolve(), target.resolve())
+        st = os.lstat(path)
     except OSError:
         return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(reparse_flag and (file_attrs & reparse_flag))
 
 
-def link_directory(link: Path, target: Path) -> None:
-    if not target.is_dir():
-        raise SyncError(f"link target directory does not exist: {target}")
-    if directory_is_linked_to(str(link), target):
+def _remove_link_or_junction(path: Path) -> None:
+    if not _is_link_or_junction(path):
         return
 
-    def remove_existing() -> None:
-        if not link.exists() and not link.is_symlink():
+    def remove_link() -> None:
+        if not _is_link_or_junction(path):
             return
         if os.name == "nt":
-            completed = subprocess.run(
-                ["cmd", "/c", "rmdir", "/s", "/q", str(link)],
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                check=False,
+            try:
+                os.rmdir(path)
+                return
+            except OSError:
+                pass
+        path.unlink()
+
+    _retry_on_permission_error(remove_link, f"removing linked path {path}")
+
+
+def _collect_client_plugin_files(
+    package: Path, client: str, *, require_manifest: bool = True
+) -> dict[str, Path]:
+    root_files = CLIENT_PLUGIN_ROOT_FILES[client]
+    manifest_rel = root_files[0]
+    source_manifest = package / manifest_rel
+    if require_manifest and not source_manifest.is_file():
+        raise SyncError(f"{client} manifest missing: {source_manifest}")
+
+    collected: dict[str, Path] = {}
+    for rel_path in root_files:
+        src = package / rel_path
+        if src.is_file():
+            collected[rel_path.as_posix()] = src
+
+    for dirname in CLIENT_PLUGIN_ROOT_DIRS:
+        root_dir = package / dirname
+        if not root_dir.is_dir():
+            continue
+        for current_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            current = Path(current_root)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in IGNORED_PACKAGE_DIRS and not _is_link_or_junction(current / d)
             )
-            if link.exists() or link.is_symlink():
-                detail = (completed.stderr or completed.stdout).strip()
-                if "access is denied" in detail.lower() or "being used by another process" in detail.lower():
-                    raise PermissionError(detail)
-                raise SyncError(detail or f"failed to remove copied plugin cache: {link}")
-        elif link.is_dir() and not link.is_symlink():
-            shutil.rmtree(link)
-        else:
-            link.unlink()
+            for filename in sorted(filenames):
+                if filename in IGNORED_PACKAGE_FILES:
+                    continue
+                src = current / filename
+                if src.suffix in IGNORED_PACKAGE_SUFFIXES:
+                    continue
+                if _is_link_or_junction(src) or not src.is_file():
+                    continue
+                rel = src.relative_to(package).as_posix()
+                collected[rel] = src
+    return collected
 
-    _retry_on_permission_error(remove_existing, f"removing existing plugin cache {link}")
 
-    link.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        completed = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()
-            raise SyncError(detail or f"failed to create junction {link} -> {target}")
+def _collect_agy_plugin_files(package: Path) -> dict[str, Path]:
+    return _collect_client_plugin_files(package, "agy", require_manifest=True)
+
+
+def _read_client_plugin_snapshot(root: Path, client: str) -> dict[str, bytes] | None:
+    if not root.is_dir():
+        return None
+    manifest_rel = CLIENT_PLUGIN_ROOT_FILES[client][0]
+    if not (root / manifest_rel).is_file():
+        return None
+    files = _collect_client_plugin_files(root, client, require_manifest=False)
+    return {rel: src.read_bytes() for rel, src in sorted(files.items())}
+
+
+def _read_agy_tree_snapshot(
+    root: Path, files: dict[str, Path] | None = None
+) -> dict[str, bytes] | None:
+    if _is_link_or_junction(root) or not root.is_dir():
+        return None
+    if files is not None:
+        return {rel: src.read_bytes() for rel, src in sorted(files.items())}
+
+    snapshot: dict[str, bytes] = {}
+    for current_root, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(current_root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in IGNORED_PACKAGE_DIRS:
+                continue
+            if _is_link_or_junction(current / d):
+                return None
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for filename in sorted(filenames):
+            if filename in IGNORED_PACKAGE_FILES:
+                continue
+            path = current / filename
+            if path.suffix in IGNORED_PACKAGE_SUFFIXES:
+                continue
+            if _is_link_or_junction(path) or not path.is_file():
+                return None
+            snapshot[path.relative_to(root).as_posix()] = path.read_bytes()
+    return snapshot
+
+
+def _stage_agy_plugin_tree(plugin: PluginSpec, stage_dir: Path) -> dict[str, Path]:
+    files = _collect_agy_plugin_files(plugin.package)
+    for rel, src in files.items():
+        dest = stage_dir / Path(*rel.split("/"))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+    return files
+
+
+def _agy_installation_is_current(
+    plugin: PluginSpec, record: dict[str, Any] | None
+) -> bool:
+    if record is None:
+        return False
+    installed_path = _normalize_reported_path(record.get("path"))
+    if installed_path is None or _is_link_or_junction(installed_path) or not installed_path.is_dir():
+        return False
+    reported_skills = set(record.get("skills") or ())
+    if not set(plugin.skill_names).issubset(reported_skills):
+        return False
+    reported_mcps = set(record.get("mcpServers") or ())
+    if not set(plugin.mcp_servers).issubset(reported_mcps):
+        return False
+    expected = _read_agy_tree_snapshot(plugin.package, _collect_agy_plugin_files(plugin.package))
+    actual = _read_agy_tree_snapshot(installed_path)
+    return expected is not None and actual == expected
+
+
+def _version_matches(expected: str | None, reported: object) -> bool:
+    if not expected:
+        return True
+    return isinstance(reported, str) and reported == expected
+
+
+def _claude_installation_is_current(
+    plugin: PluginSpec, record: dict[str, Any] | None
+) -> bool:
+    if record is None or not _version_matches(plugin.version, record.get("version")):
+        return False
+    installed_path = _normalize_reported_path(record.get("installPath"))
+    if installed_path is None or _is_link_or_junction(installed_path) or not installed_path.is_dir():
+        return False
+    expected = _read_client_plugin_snapshot(plugin.package, "claude")
+    actual = _read_client_plugin_snapshot(installed_path, "claude")
+    return expected is not None and actual == expected
+
+
+def _codex_cache_dir(
+    plugin: PluginSpec, marketplace: MarketplaceSpec, version: object
+) -> Path | None:
+    if not isinstance(version, str) or not version.strip():
+        return None
+    if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+_-]*", version):
+        return None
+    return client_home("codex") / "plugins" / "cache" / marketplace.name / plugin.name / version
+
+
+def _codex_installation_is_current(
+    plugin: PluginSpec, marketplace: MarketplaceSpec, record: dict[str, Any] | None
+) -> bool:
+    if record is None or not _version_matches(plugin.version, record.get("version")):
+        return False
+    cache_path = _codex_cache_dir(plugin, marketplace, record.get("version"))
+    if cache_path is None or _is_link_or_junction(cache_path) or not cache_path.is_dir():
+        return False
+    expected = _read_client_plugin_snapshot(plugin.package, "codex")
+    actual = _read_client_plugin_snapshot(cache_path, "codex")
+    return expected is not None and actual == expected
+
+
+def _grok_installation_is_current(
+    plugin: PluginSpec, record: dict[str, Any] | None
+) -> bool:
+    if record is None or not _version_matches(plugin.version, record.get("version")):
+        return False
+    installed_path = _normalize_reported_path(record.get("path"))
+    if installed_path is None or not installed_path.is_dir():
+        return False
+    if _is_link_or_junction(installed_path):
+        # On Windows, legacy junctions must be replaced with native real-directory installs.
+        if os.name == "nt":
+            return False
+        try:
+            return same_path(installed_path.resolve(), plugin.package.resolve())
+        except OSError:
+            return False
+    expected = _read_client_plugin_snapshot(plugin.package, "grok")
+    actual = _read_client_plugin_snapshot(installed_path, "grok")
+    return expected is not None and actual == expected
+
+
+def _unlink_legacy_grok_cache(
+    plugin: PluginSpec, target: ClientTarget, runner: CommandRunner
+) -> None:
+    if os.name != "nt":
         return
-    link.symlink_to(target, target_is_directory=True)
+    installed = exact_record(
+        records(runner.inspect(target, ("plugin", "list", "--json")), "plugins"),
+        "name",
+        plugin.name,
+    )
+    if installed is None:
+        return
+    cache_path = _normalize_reported_path(installed.get("path"))
+    if cache_path is not None and _is_link_or_junction(cache_path):
+        logging.info(
+            "client=grok plugin=%s action=unlink-legacy-cache path=%s",
+            plugin.name,
+            cache_path,
+        )
+        _remove_link_or_junction(cache_path)
 
 
 def records(payload: Any, field_name: str) -> list[dict[str, Any]]:
@@ -1222,12 +1452,6 @@ def grok_reported_source(installed_plugin: dict[str, Any], plugin_name: str) -> 
     return source
 
 
-def package_needs_staging(plugin: PluginSpec) -> bool:
-    if same_path(plugin.package, plugin.root):
-        return True
-    return any((plugin.package / entry).exists() for entry in STAGING_TRIGGER_ENTRIES)
-
-
 def plan_claude_plugin(
     plugin: PluginSpec,
     marketplace: MarketplaceSpec,
@@ -1259,13 +1483,27 @@ def plan_claude_plugin(
             )
     selector = f"{plugin.name}@{marketplace.name}"
     installed = records(runner.inspect(target, ("plugin", "list", "--json")), "plugins")
-    action = "update" if has_field_value(installed, "id", selector) else "install"
-    commands.append(
-        Command(
-            ("plugin", action, selector, "--scope", "user"),
-            f"{action} plugin {selector}",
+    installed_plugin = exact_record(installed, "id", selector)
+    if installed_plugin is None:
+        commands.append(
+            Command(
+                ("plugin", "install", selector, "--scope", "user"),
+                f"install plugin {selector}",
+            )
         )
-    )
+    elif not _claude_installation_is_current(plugin, installed_plugin):
+        commands.extend(
+            [
+                Command(
+                    ("plugin", "uninstall", selector, "--scope", "user"),
+                    f"refresh plugin {selector} (remove stale cache)",
+                ),
+                Command(
+                    ("plugin", "install", selector, "--scope", "user"),
+                    f"install plugin {selector}",
+                ),
+            ]
+        )
     return ClientPlan("claude", tuple(commands), ("plugin", "list", "--json"), selector)
 
 
@@ -1297,12 +1535,26 @@ def plan_codex_plugin(
             f"{registered['root']}"
         )
     selector = f"{plugin.name}@{marketplace.name}"
-    commands.append(
-        Command(
-            ("plugin", "add", selector, "--json"),
-            f"install or refresh plugin {selector}",
+    installed_plugin: dict[str, Any] | None = None
+    if registered is not None:
+        payload = runner.inspect(
+            target, ("plugin", "list", "--marketplace", marketplace.name, "--json")
         )
-    )
+        installed_records = [
+            item
+            for item in records(payload, "installed")
+            if item.get("name") == plugin.name and item.get("marketplaceName") == marketplace.name
+        ]
+        if len(installed_records) > 1:
+            raise SyncError(f"CLI returned more than one Codex record for {selector}")
+        installed_plugin = installed_records[0] if installed_records else None
+    if not _codex_installation_is_current(plugin, marketplace, installed_plugin):
+        commands.append(
+            Command(
+                ("plugin", "add", selector, "--json"),
+                f"install or refresh plugin {selector}",
+            )
+        )
     return ClientPlan(
         "codex",
         tuple(commands),
@@ -1326,18 +1578,19 @@ def plan_grok_plugin(
         )
     else:
         source = grok_reported_source(installed_plugin, plugin.name)
-        if same_path(resolve_path(plugin.root, source), plugin.package):
-            commands = (
-                Command(
-                    ("plugin", "update", plugin.name),
-                    f"update plugin {plugin.name}",
-                ),
-            )
+        same_source = same_path(resolve_path(plugin.root, source), plugin.package)
+        if same_source and _grok_installation_is_current(plugin, installed_plugin):
+            commands = ()
         else:
+            remove_label = (
+                f"refresh plugin {plugin.name} (remove stale cache)"
+                if same_source
+                else f"remove plugin {plugin.name} from previous source"
+            )
             commands = (
                 Command(
                     ("plugin", "uninstall", plugin.name, "--confirm"),
-                    f"remove plugin {plugin.name} from previous source",
+                    remove_label,
                 ),
                 Command(
                     ("plugin", "install", str(plugin.package), "--trust"),
@@ -1350,7 +1603,9 @@ def plan_grok_plugin(
 def plan_agy_plugin(
     plugin: PluginSpec, target: ClientTarget, runner: CommandRunner
 ) -> ClientPlan:
-    output = runner.change(target, ("plugin", "validate", str(plugin.package)))
+    with tempfile.TemporaryDirectory(prefix=f"agy-validate-{plugin.name}-") as tmp_dir:
+        _stage_agy_plugin_tree(plugin, Path(tmp_dir))
+        output = runner.change(target, ("plugin", "validate", tmp_dir))
     if output:
         for line in output.splitlines():
             stripped = line.strip()
@@ -1358,24 +1613,27 @@ def plan_agy_plugin(
                 logging.warning("client=agy plugin=%s validate=%s", plugin.name, stripped)
     installed = records(runner.inspect(target, ("plugin", "list", "--json")), "plugins")
     installed_plugin = exact_record(installed, "name", plugin.name)
-    if installed_plugin is not None and directory_is_linked_to(
-        installed_plugin.get("path"), plugin.package
-    ):
+    if _agy_installation_is_current(plugin, installed_plugin):
         return ClientPlan("agy", (), ("plugin", "list", "--json"), plugin.name)
 
-    needs_staging = package_needs_staging(plugin)
-    label = (
-        f"stage-install and link plugin {plugin.name}"
-        if needs_staging
-        else f"install and link plugin {plugin.name}"
+    installed_path = (
+        _normalize_reported_path(installed_plugin.get("path"))
+        if installed_plugin is not None
+        else None
     )
+    if installed_path is not None and _is_link_or_junction(installed_path):
+        label = f"replace linked cache and stage-install plugin {plugin.name}"
+    elif installed_plugin is None:
+        label = f"stage-install plugin {plugin.name}"
+    else:
+        label = f"refresh staged plugin {plugin.name}"
     commands = (Command(("plugin", "install", str(plugin.package)), label),)
     return ClientPlan(
         "agy",
         commands,
         ("plugin", "list", "--json"),
         plugin.name,
-        needs_staging=needs_staging,
+        needs_staging=True,
     )
 
 
@@ -1512,7 +1770,7 @@ def list_plugin(
     return Outcome(target.name, state, selector)
 
 
-def link_installed_plugin(
+def _install_agy_with_staging(
     plugin: PluginSpec, target: ClientTarget, runner: CommandRunner
 ) -> None:
     installed = exact_record(
@@ -1520,33 +1778,37 @@ def link_installed_plugin(
         "name",
         plugin.name,
     )
-    if installed is None:
-        raise SyncError(f"{target.name} did not report installed plugin {plugin.name}")
-    cache = installed.get("path")
-    if not isinstance(cache, str) or not cache.strip():
-        raise SyncError(f"{target.name} plugin {plugin.name} does not report its path")
-    logging.info(
-        "client=%s plugin=%s action=link cache=%s target=%s",
-        target.name,
-        plugin.name,
-        cache,
-        plugin.package,
-    )
-    link_directory(Path(cache), plugin.package)
+    candidates: list[Path] = []
+    if installed is not None:
+        reported_path = _normalize_reported_path(installed.get("path"))
+        if reported_path is not None:
+            candidates.append(reported_path)
+    default_path = client_home("agy") / "plugins" / plugin.name
+    if not any(same_path(existing, default_path) for existing in candidates):
+        candidates.append(default_path)
+    for candidate in candidates:
+        if _is_link_or_junction(candidate):
+            logging.info(
+                "client=agy plugin=%s action=unlink-legacy-cache path=%s",
+                plugin.name,
+                candidate,
+            )
+            _remove_link_or_junction(candidate)
 
-
-def _install_agy_with_staging(
-    plugin: PluginSpec, target: ClientTarget, runner: CommandRunner
-) -> None:
-    manifest_rel = Path(".antigravity-plugin") / "plugin.json"
-    source_manifest = plugin.package / manifest_rel
-    if not source_manifest.is_file():
-        raise SyncError(f"Antigravity manifest missing: {source_manifest}")
     with tempfile.TemporaryDirectory(prefix=f"agy-stage-{plugin.name}-") as tmp_dir:
-        staged_manifest = Path(tmp_dir) / manifest_rel
-        staged_manifest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_manifest, staged_manifest)
-        runner.change(target, ("plugin", "install", tmp_dir))
+        _stage_agy_plugin_tree(plugin, Path(tmp_dir))
+        for attempt in range(WINDOWS_LOCK_RETRIES):
+            try:
+                runner.change(target, ("plugin", "install", tmp_dir))
+                return
+            except SyncError as error:
+                detail = str(error).lower()
+                is_transient_lock = os.name == "nt" and (
+                    "access is denied" in detail or "being used by another process" in detail
+                )
+                if not is_transient_lock or attempt == WINDOWS_LOCK_RETRIES - 1:
+                    raise
+                time.sleep(0.25 * (attempt + 1))
 
 
 def verify_plugin(
@@ -1569,21 +1831,62 @@ def verify_plugin(
 
     payload = runner.inspect(target, plan.verification)
     if target.name == "claude":
-        found = has_field_value(records(payload, "plugins"), "id", plan.selector)
+        record = exact_record(records(payload, "plugins"), "id", plan.selector)
+        found = record is not None
+        if expect_present and record is not None:
+            installed_path = _normalize_reported_path(record.get("installPath"))
+            if installed_path is not None and installed_path.is_dir():
+                if not _claude_installation_is_current(plugin, record):
+                    raise SyncError(
+                        f"claude plugin {plan.selector} cache does not match source: {installed_path}"
+                    )
     elif target.name == "codex":
-        found = codex_has_plugin(
-            records(payload, "installed"), plugin.name, marketplace.name
-        )
+        installed_records = [
+            item
+            for item in records(payload, "installed")
+            if item.get("name") == plugin.name and item.get("marketplaceName") == marketplace.name
+        ]
+        found = bool(installed_records)
+        if expect_present and installed_records:
+            cache_path = _codex_cache_dir(plugin, marketplace, installed_records[0].get("version"))
+            if cache_path is not None and cache_path.is_dir():
+                if not _codex_installation_is_current(plugin, marketplace, installed_records[0]):
+                    raise SyncError(
+                        f"codex plugin {plan.selector} cache does not match source: {cache_path}"
+                    )
+    elif target.name == "grok":
+        record = exact_record(records(payload, "plugins"), "name", plan.selector)
+        found = record is not None
+        if expect_present and record is not None:
+            source = grok_reported_source(record, plugin.name)
+            if not same_path(resolve_path(plugin.root, source), plugin.package):
+                raise SyncError(
+                    f"grok plugin {plugin.name} source does not match {plugin.package}: {source}"
+                )
+            installed_path = _normalize_reported_path(record.get("path"))
+            if installed_path is not None and (installed_path.exists() or _is_link_or_junction(installed_path)):
+                if not _grok_installation_is_current(plugin, record):
+                    raise SyncError(
+                        f"grok plugin {plugin.name} cache does not match source: {installed_path}"
+                    )
     else:
         record = exact_record(records(payload, "plugins"), "name", plan.selector)
         found = record is not None
         if expect_present and record is not None:
-            if not directory_is_linked_to(record.get("path"), plugin.package):
+            installed_path = _normalize_reported_path(record.get("path"))
+            if installed_path is None or _is_link_or_junction(installed_path) or not installed_path.is_dir():
                 raise SyncError(
-                    f"{target.name} plugin {plugin.name} path is not linked to {plugin.package}: "
+                    f"agy plugin {plugin.name} must be installed as a real directory (not a symlink/junction): "
                     f"{record.get('path')}"
                 )
-            if target.name == "agy" and plugin.mcp_servers:
+            reported_skills = set(record.get("skills") or ())
+            missing_skills = sorted(set(plugin.skill_names) - reported_skills)
+            if missing_skills:
+                raise SyncError(
+                    f"agy plugin {plugin.name} did not load skills: "
+                    f"{', '.join(missing_skills)}"
+                )
+            if plugin.mcp_servers:
                 reported_mcps = set(record.get("mcpServers") or ())
                 missing_mcps = sorted(set(plugin.mcp_servers) - reported_mcps)
                 if missing_mcps:
@@ -1591,6 +1894,14 @@ def verify_plugin(
                         f"agy plugin {plugin.name} did not load MCP servers: "
                         f"{', '.join(missing_mcps)}"
                     )
+            expected = _read_agy_tree_snapshot(
+                plugin.package, _collect_agy_plugin_files(plugin.package)
+            )
+            actual = _read_agy_tree_snapshot(installed_path)
+            if expected is None or actual != expected:
+                raise SyncError(
+                    f"agy plugin {plugin.name} installed files do not match staged source: {installed_path}"
+                )
     if found != expect_present:
         state = "did not report" if expect_present else "still reports"
         raise SyncError(f"{target.name} {state} {plan.selector}")
@@ -1624,13 +1935,13 @@ def execute_plugin_apply(
                 plan.selector,
                 command.label,
             )
+            if target.name == "grok" and command.arguments[:2] == ("plugin", "uninstall"):
+                _unlink_legacy_grok_cache(plugin, target, runner)
             if target.name == "agy" and plan.needs_staging and command.arguments[:2] == ("plugin", "install"):
                 _install_agy_with_staging(plugin, target, runner)
             else:
                 runner.change(target, command.arguments)
 
-        if target.name in {"grok", "agy"}:
-            link_installed_plugin(plugin, target, runner)
         verify_plugin(plugin, marketplace, target, plan, runner, expect_present=True)
     except SyncError as error:
         logging.error(
@@ -1679,6 +1990,8 @@ def execute_plugin_removal(
                 plan.selector,
                 command.label,
             )
+            if target.name == "grok" and command.arguments[:2] == ("plugin", "uninstall"):
+                _unlink_legacy_grok_cache(plugin, target, runner)
             runner.change(target, command.arguments)
         verify_plugin(plugin, marketplace, target, plan, runner, expect_present=False)
     except SyncError as error:
@@ -1714,7 +2027,7 @@ def skill_target_path(skill: SkillSpec, client: str) -> Path:
 
 def validate_skill_target(skill: SkillSpec, client: str, *, for_removal: bool) -> Path:
     destination = skill_target_path(skill, client)
-    if destination.is_symlink():
+    if _is_link_or_junction(destination):
         raise SyncError(f"refusing to operate on a symlink skill target: {destination}")
     if destination.exists() and not destination.is_dir():
         raise SyncError(f"managed skill target is not a directory: {destination}")
@@ -1725,7 +2038,7 @@ def validate_skill_target(skill: SkillSpec, client: str, *, for_removal: bool) -
 
 def list_skill(skill: SkillSpec, target: ClientTarget) -> Outcome:
     destination = skill_target_path(skill, target.name)
-    if destination.is_symlink():
+    if _is_link_or_junction(destination):
         logging.error(
             "client=%s skill=%s action=list state=invalid reason=symlink",
             target.name,
@@ -1749,7 +2062,7 @@ def list_skill(skill: SkillSpec, target: ClientTarget) -> Outcome:
 
 
 def replace_skill_leaf(source: Path, destination: Path) -> None:
-    if destination.is_symlink():
+    if _is_link_or_junction(destination):
         raise SyncError(f"refusing to replace a symlink: {destination}")
     if destination.exists() and not destination.is_dir():
         raise SyncError(f"refusing to replace non-directory skill target: {destination}")
