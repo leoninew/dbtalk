@@ -15,7 +15,7 @@
 - Manage MySQL schemas and users, and PostgreSQL schemas and roles
 - Grant and revoke permission profiles; inspect native permissions with `permissions list/show`
 - Create and restore MySQL SQL dumps and PostgreSQL custom archives
-- Provide database-focused skills for Codex, Claude, and Grok agents
+- Provide database-focused skills for Claude Code, Codex, Grok Build, and Antigravity agents
 
 ## Installation
 
@@ -125,7 +125,7 @@ Session commands require a database: `--database` overrides the DSN database and
 
 ## Agent integration
 
-The repository ships a `dbtalk` plugin for Codex, Claude, and Grok with three skills:
+The repository ships a `dbtalk` plugin for Claude Code, Codex, Grok Build, and Antigravity with three skills:
 
 - `dbtalk`: SQL and JSONL data transfer
 - `dbtalk-mysql`: MySQL schemas, users, permissions, and dump/restore

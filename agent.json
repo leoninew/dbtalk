@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "marketplace": {
+    "name": "dbtalk-local",
+    "displayName": "dbtalk",
+    "description": "Local dbtalk database workflow plugins.",
+    "owner": "Local developer"
+  },
+  "plugins": [
+    {
+      "name": "dbtalk",
+      "path": "./plugins/dbtalk",
+      "version": "0.1.0",
+      "description": "MySQL and PostgreSQL management, backup, and JSONL data transfer workflows for dbtalk.",
+      "author": {
+        "name": "Local developer"
+      },
+      "category": "Productivity",
+      "codexInterface": {
+        "displayName": "dbtalk",
+        "shortDescription": "Operate dbtalk database workflows.",
+        "longDescription": "Provides dbtalk workflows for MySQL and PostgreSQL database, user/role, authorization, backup, restore, and JSONL transfer.",
+        "developerName": "Local developer",
+        "category": "Productivity",
+        "capabilities": [],
+        "defaultPrompt": "Use dbtalk to manage databases, users, roles, authorization, backups, restores, exports, or imports."
+      }
+    }
+  ],
+  "skills": [],
+  "mcpServers": {}
+}

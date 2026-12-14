@@ -18,7 +18,7 @@ dbtalk query --dsn-env DBTALK_DSN_APP --sql 'SELECT 1 AS ok' --format json \
 | PostgreSQL dump/restore | CLI 边界记录开始、完成或失败，以及显式指定的目标库、文件和清理选项；Docker 镜像拉取使用 INFO 日志 |
 | MySQL dump/restore | 沿用操作函数中的开始、阶段进度、完成和失败日志 |
 | JSONL export/import | 沿用操作函数中的开始、连接、表进度、提交/回滚及完成/失败日志 |
-| `scripts/backup-db.py`、`scripts/install.py` | 沿用脚本入口配置及已有关键过程日志；这些独立脚本的诊断日志写入 stdout |
+| `scripts/backup-db.py`、`scripts/agent.py` | 沿用脚本入口配置及已有关键过程日志；这些独立脚本的诊断日志写入 stdout |
 
 CLI 通用记录包含命令路径，结束时包含 `elapsed_ms`；删库会记录 `if_exists`、`force` 和 `yes`。MySQL dump/restore 和 JSONL 传输已有过程日志，CLI 不重复生成一组开始/结束日志。`--help` 和进入命令回调前的参数解析错误不生成操作日志。
 

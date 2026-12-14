@@ -15,7 +15,7 @@
 - 管理 MySQL schema、user 和 PostgreSQL schema、role
 - 使用 `grant`、`revoke` 管理权限 profile，使用 `permissions list/show` 查看原生权限
 - 创建和恢复 MySQL SQL dump、PostgreSQL custom archive
-- 为 Codex、Claude 和 Grok Agent 提供数据库操作 skills
+- 为 Claude Code、Codex、Grok Build 和 Antigravity Agent 提供数据库操作 skills
 
 ## 安装
 
@@ -125,7 +125,7 @@ mssql+pymssql://user:password@host:1433/app
 
 ## Agent 集成
 
-仓库包含一个可供 Codex、Claude 和 Grok 使用的 `dbtalk` plugin，提供三个 skills：
+仓库包含一个可供 Claude Code、Codex、Grok Build 和 Antigravity 使用的 `dbtalk` plugin，提供三个 skills：
 
 - `dbtalk`：通用 SQL 和 JSONL 数据传输
 - `dbtalk-mysql`：MySQL schema、用户、权限和 dump/restore
