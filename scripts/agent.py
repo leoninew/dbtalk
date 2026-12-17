@@ -29,12 +29,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Sync engine: agent-neutral-layout 2.3.0 (stdlib only, zero project config block).
-ENGINE_VERSION = "2.3.0"
+# Sync engine: agent-neutral-layout 2.4.0 (stdlib only, zero project config block).
+ENGINE_VERSION = "2.4.0"
 CLIENTS = ("claude", "codex", "grok", "agy")
 CLIENT_SET = frozenset(CLIENTS)
 ASSET_CHOICES = ("all", "plugin", "skill", "mcp")
 COMMAND_TIMEOUT_SECONDS = 120
+# POSIX shell 约定：126 = 找到但无法执行，127 = 命令或解释器不存在。
+UNAVAILABLE_EXIT_CODES = frozenset({126, 127})
 MAX_SKILL_BYTES = 24000
 WINDOWS_LOCK_RETRIES = 5
 
@@ -152,6 +154,10 @@ def configure_logging() -> None:
 
 class SyncError(RuntimeError):
     """报告契约校验、派生漂移、客户端命令或受管目录失败。"""
+
+
+class ClientUnavailableError(SyncError):
+    """客户端命令可被发现但无法运行（损坏安装、缺少解释器或无执行权限）。"""
 
 
 @dataclass(frozen=True)
@@ -1052,8 +1058,28 @@ def select_targets(
             "required client commands are unavailable: " + "; ".join(missing)
         )
     if not ready:
-        raise SyncError("no selected client command is installed")
+        logging.warning(
+            "asset=%s action=skip reason=no supported agent client command is installed",
+            asset_label,
+        )
     return ready, outcomes
+
+
+def skip_unavailable_target(
+    target: ClientTarget,
+    error: ClientUnavailableError,
+    asset_label: str,
+    outcomes: list[Outcome],
+) -> None:
+    """自动模式下把可发现但无法运行的客户端记为 skipped，而不是整体失败。"""
+    detail = f"{target.name} command is installed but cannot run: {error}"
+    logging.warning(
+        "client=%s asset=%s action=skip reason=%s",
+        target.name,
+        asset_label,
+        detail,
+    )
+    outcomes.append(Outcome(target.name, "skipped", detail))
 
 
 class CommandRunner:
@@ -1090,7 +1116,9 @@ class CommandRunner:
                 check=False,
             )
         except OSError as error:
-            raise SyncError(f"could not execute {target.name} CLI ({cmd[0]}): {error}") from error
+            raise ClientUnavailableError(
+                f"could not execute {target.name} CLI ({cmd[0]}): {error}"
+            ) from error
         except subprocess.TimeoutExpired as error:
             raise SyncError(
                 f"{target.name} CLI timed out after {COMMAND_TIMEOUT_SECONDS}s while running "
@@ -1104,6 +1132,8 @@ class CommandRunner:
             for stream, output in (("stderr", completed.stderr), ("stdout", completed.stdout)):
                 if output and output.strip():
                     details.append(f"{stream}: {output.strip()}")
+            if completed.returncode in UNAVAILABLE_EXIT_CODES:
+                raise ClientUnavailableError("\n".join(details))
             raise SyncError("\n".join(details))
         return completed
 
@@ -2722,71 +2752,114 @@ def run_lifecycle(
     dry_run: bool,
     outcomes: list[Outcome],
     runner: CommandRunner | None = None,
+    skip_unavailable: bool = False,
 ) -> int:
+    """执行生命周期命令；skip_unavailable 为真时把无法运行的客户端记为 skipped。"""
     active_runner = runner or CommandRunner(manifest.root)
+    asset_label = ",".join(selected_assets)
 
     if command == "list":
         for target in targets:
-            if "plugin" in selected_assets and manifest.marketplace is not None:
-                for plugin in manifest.plugins:
-                    outcomes.append(
-                        list_plugin(plugin, manifest.marketplace, target, active_runner)
-                    )
-            if "skill" in selected_assets:
-                for skill in manifest.skills:
-                    outcomes.append(list_skill(skill, target))
-            if "mcp" in selected_assets:
-                for mcp_spec in manifest.mcp_servers.values():
-                    outcomes.append(list_global_mcp(mcp_spec, target, active_runner))
+            target_outcomes: list[Outcome] = []
+            try:
+                if "plugin" in selected_assets and manifest.marketplace is not None:
+                    for plugin in manifest.plugins:
+                        target_outcomes.append(
+                            list_plugin(plugin, manifest.marketplace, target, active_runner)
+                        )
+                if "skill" in selected_assets:
+                    for skill in manifest.skills:
+                        target_outcomes.append(list_skill(skill, target))
+                if "mcp" in selected_assets:
+                    for mcp_spec in manifest.mcp_servers.values():
+                        target_outcomes.append(list_global_mcp(mcp_spec, target, active_runner))
+            except ClientUnavailableError as error:
+                if not skip_unavailable:
+                    raise
+                skip_unavailable_target(target, error, asset_label, outcomes)
+                continue
+            outcomes.extend(target_outcomes)
         return 1 if any(outcome.status == "failed" for outcome in outcomes) else 0
 
     # 阶段 1：全量预检与只读规划（任何写入前完成）
     if command in {"check", "apply"}:
         check_derived_drift(manifest)
 
-    plugin_plans: list[tuple[PluginSpec, list[ClientPlan]]] = []
-    if "plugin" in selected_assets and manifest.marketplace is not None:
-        allow_heal = command == "apply" and not dry_run
-        registered_mp_planned: set[str] = set()
-        for plugin in manifest.plugins:
-            plans: list[ClientPlan] = []
-            for target in targets:
-                if command == "remove":
-                    plans.append(
-                        plan_plugin_removal(plugin, manifest.marketplace, target, active_runner)
-                    )
-                else:
+    plan_plugins = "plugin" in selected_assets and manifest.marketplace is not None
+    allow_heal = command == "apply" and not dry_run
+    usable_targets: list[ClientTarget] = []
+    target_plugin_plans: list[list[ClientPlan]] = []
+    target_mcp_plans: list[list[ClientPlan]] = []
+    for target in targets:
+        plugin_target_plans: list[ClientPlan] = []
+        mcp_target_plans: list[ClientPlan] = []
+        try:
+            if plan_plugins:
+                assert manifest.marketplace is not None
+                marketplace_add_planned = False
+                for plugin in manifest.plugins:
+                    if command == "remove":
+                        plugin_target_plans.append(
+                            plan_plugin_removal(
+                                plugin, manifest.marketplace, target, active_runner
+                            )
+                        )
+                        continue
                     plan = plan_plugin(
                         plugin,
                         manifest.marketplace,
                         target,
                         active_runner,
                         allow_heal=allow_heal,
-                        skip_marketplace_add=(target.name in registered_mp_planned),
+                        skip_marketplace_add=marketplace_add_planned,
                     )
                     if any(
                         cmd.arguments[:3] == ("plugin", "marketplace", "add")
                         for cmd in plan.commands
                     ):
-                        registered_mp_planned.add(target.name)
-                    plans.append(plan)
-            plugin_plans.append((plugin, plans))
+                        marketplace_add_planned = True
+                    plugin_target_plans.append(plan)
 
-    if "skill" in selected_assets:
-        for skill in manifest.skills:
-            for target in targets:
-                validate_skill_target(skill, target.name, for_removal=(command == "remove"))
+            if "skill" in selected_assets:
+                for skill in manifest.skills:
+                    validate_skill_target(skill, target.name, for_removal=(command == "remove"))
 
-    mcp_plans: list[tuple[McpServerSpec, list[ClientPlan]]] = []
-    if "mcp" in selected_assets:
-        for mcp_spec in manifest.mcp_servers.values():
-            plans = []
-            for target in targets:
-                if command == "remove":
-                    plans.append(plan_global_mcp_remove(mcp_spec, target, active_runner))
-                else:
-                    plans.append(plan_global_mcp_apply(mcp_spec, target, active_runner))
-            mcp_plans.append((mcp_spec, plans))
+            if "mcp" in selected_assets:
+                for mcp_spec in manifest.mcp_servers.values():
+                    if command == "remove":
+                        mcp_target_plans.append(
+                            plan_global_mcp_remove(mcp_spec, target, active_runner)
+                        )
+                    else:
+                        mcp_target_plans.append(
+                            plan_global_mcp_apply(mcp_spec, target, active_runner)
+                        )
+        except ClientUnavailableError as error:
+            if not skip_unavailable:
+                raise
+            skip_unavailable_target(target, error, asset_label, outcomes)
+            continue
+        usable_targets.append(target)
+        target_plugin_plans.append(plugin_target_plans)
+        target_mcp_plans.append(mcp_target_plans)
+
+    targets = usable_targets
+    plugin_plans: list[tuple[PluginSpec, list[ClientPlan]]] = (
+        [
+            (plugin, [plans[index] for plans in target_plugin_plans])
+            for index, plugin in enumerate(manifest.plugins)
+        ]
+        if plan_plugins
+        else []
+    )
+    mcp_plans: list[tuple[McpServerSpec, list[ClientPlan]]] = (
+        [
+            (mcp_spec, [plans[index] for plans in target_mcp_plans])
+            for index, mcp_spec in enumerate(manifest.mcp_servers.values())
+        ]
+        if "mcp" in selected_assets
+        else []
+    )
 
     # 阶段 2：check / --dry-run 仅汇报计划并零写入退出
     if command == "check" or dry_run:
@@ -2879,7 +2952,7 @@ def run_lifecycle(
                     or failed
                 )
 
-    if not failed:
+    if not failed and targets:
         logging.info(
             "Restart active agent sessions to load updated plugins, skills, or MCP servers."
         )
@@ -2915,10 +2988,11 @@ def main(
 
         selected_assets = resolve_selected_assets(manifest, args.asset)
         requested, explicit = requested_clients(args)
+        strict = getattr(args, "strict", False)
         targets, selection = select_targets(
             requested,
             explicit,
-            getattr(args, "strict", False),
+            strict,
             args.asset,
             find_command=find_command,
         )
@@ -2931,6 +3005,7 @@ def main(
             dry_run=getattr(args, "dry_run", False),
             outcomes=outcomes,
             runner=runner,
+            skip_unavailable=not (explicit or strict),
         )
     except SyncError as error:
         logging.error("command=%s failed: %s", args.command, error)

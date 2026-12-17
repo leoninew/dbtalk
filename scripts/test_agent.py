@@ -470,15 +470,16 @@ def test_client_selection_auto_explicit_and_strict(tmp_path: Path, monkeypatch: 
     assert [t.name for t in targets] == ["agy"]
     assert {o.client for o in outcomes if o.status == "skipped"} == {"claude", "codex", "grok"}
 
-    # All missing fails without creating any Home
-    with pytest.raises(sync.SyncError, match="no selected client command is installed"):
-        sync.select_targets(
-            sync.CLIENTS,
-            explicit=False,
-            strict=False,
-            asset_label="plugin",
-            find_command=lambda _n: None,
-        )
+    # All missing is a zero-target no-op without creating any Home
+    targets, outcomes = sync.select_targets(
+        sync.CLIENTS,
+        explicit=False,
+        strict=False,
+        asset_label="plugin",
+        find_command=lambda _n: None,
+    )
+    assert targets == []
+    assert {o.client for o in outcomes if o.status == "skipped"} == set(sync.CLIENTS)
     assert not home.exists()
 
     # Explicit or strict fails before any writes when a client is missing
@@ -494,6 +495,96 @@ def test_client_selection_auto_explicit_and_strict(tmp_path: Path, monkeypatch: 
                 asset_label="plugin",
                 find_command=lambda name: "/bin/claude" if name.startswith("claude") else None,
             )
+
+
+@pytest.mark.parametrize("command", ["check", "list", "apply", "remove"])
+def test_auto_mode_without_any_client_exits_zero_without_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setattr(sync.Path, "home", classmethod(lambda _cls: home))
+    repo = _create_sample_repo(tmp_path)
+    sync.sync_manifests(sync.load_manifest(repo), dry_run=False)
+    runner = FakeRunner(inspect_handler=lambda _t, _a: pytest.fail("CLI must not be called"))
+
+    rc = sync.main([command], repo_root=repo, find_command=lambda _n: None, runner=runner)
+
+    assert rc == 0
+    assert runner.inspect_calls == []
+    assert runner.change_calls == []
+    assert not home.exists()
+
+
+def _broken_claude_handler(handler: Any) -> Any:
+    def inspect(target: Any, args: tuple[str, ...]) -> Any:
+        if target.name == "claude":
+            raise sync.ClientUnavailableError(
+                "could not execute claude CLI (/fake/bin/claude): [Errno 8] Exec format error"
+            )
+        return handler(target, args)
+
+    return inspect
+
+
+@pytest.mark.parametrize("command", ["check", "apply", "remove"])
+def test_auto_mode_skips_client_that_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setattr(sync.Path, "home", classmethod(lambda _cls: tmp_path / "home"))
+    repo = _create_sample_repo(
+        tmp_path, include_plugin_mcp=False, include_skills=False, include_global_mcp=False
+    )
+    sync.sync_manifests(sync.load_manifest(repo), dry_run=False)
+    codex_mps: list[dict[str, Any]] = []
+    codex_installed: set[str] = set()
+
+    def codex_inspect(_target: Any, args: tuple[str, ...]) -> Any:
+        if args[:3] == ("plugin", "marketplace", "list"):
+            return {"marketplaces": codex_mps}
+        return {
+            "installed": [
+                {"name": name, "marketplaceName": "demo-local"} for name in sorted(codex_installed)
+            ]
+        }
+
+    def codex_change(_target: Any, args: tuple[str, ...]) -> str:
+        if args[:3] == ("plugin", "marketplace", "add"):
+            codex_mps.append({"name": "demo-local", "root": str(repo)})
+        elif args[:2] == ("plugin", "add"):
+            codex_installed.add(args[2].split("@", 1)[0])
+        elif args[:2] == ("plugin", "remove"):
+            codex_installed.discard(args[2].split("@", 1)[0])
+        return ""
+
+    runner = FakeRunner(
+        inspect_handler=_broken_claude_handler(codex_inspect), change_handler=codex_change
+    )
+    rc = sync.main(
+        [command],
+        repo_root=repo,
+        find_command=lambda name: f"/fake/bin/{name}" if name in {"claude", "codex"} else None,
+        runner=runner,
+    )
+
+    assert rc == 0
+    assert all(client == "codex" for client, _args in runner.change_calls)
+    if command == "apply":
+        assert codex_installed == {"demo"}
+
+
+def test_explicit_client_that_cannot_run_fails_before_writes(tmp_path: Path) -> None:
+    repo = _create_sample_repo(
+        tmp_path, include_plugin_mcp=False, include_skills=False, include_global_mcp=False
+    )
+    sync.sync_manifests(sync.load_manifest(repo), dry_run=False)
+    runner = FakeRunner(
+        inspect_handler=_broken_claude_handler(lambda _t, _a: {"marketplaces": [], "installed": []})
+    )
+
+    for argv in (["apply", "--claude", "--codex"], ["apply", "--strict"]):
+        rc = sync.main(argv, repo_root=repo, find_command=_all_clients_found, runner=runner)
+        assert rc == 1
+    assert runner.change_calls == []
 
 
 def test_multi_plugin_deduplicates_marketplace_add(tmp_path: Path) -> None:
@@ -1203,6 +1294,24 @@ def test_command_runner_utf8_decoding_and_error_details(
     with pytest.raises(sync.SyncError) as exc_info:
         runner.change(target, ("plugin", "validate", "."))
     text = str(exc_info.value)
+    assert not isinstance(exc_info.value, sync.ClientUnavailableError)
     assert "exit code 42" in text
     assert "stderr: err 中文" in text
     assert "stdout: out detail" in text
+
+
+@pytest.mark.parametrize("failure", ["oserror", 126, 127])
+def test_command_runner_reports_unrunnable_client_as_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | int
+) -> None:
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if failure == "oserror":
+            raise OSError(8, "Exec format error")
+        assert isinstance(failure, int)
+        return subprocess.CompletedProcess(cmd, failure, stdout="", stderr="cannot execute")
+
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+    runner = sync.CommandRunner(tmp_path)
+    target = sync.ClientTarget("claude", ("/bin/claude",))
+    with pytest.raises(sync.ClientUnavailableError):
+        runner.inspect(target, ("plugin", "list", "--json"))
