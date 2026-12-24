@@ -135,6 +135,8 @@ def read_sql_file(path: Path) -> str:
 def sql_script_statements(script: str, *, dialect: DatabaseDriver | None = None) -> tuple[str, ...]:
     if dialect == "mssql":
         return _tsql_batches(script)
+    if dialect == "postgresql":
+        return _postgres_statements(script)
     statements: list[str] = []
     for raw in sqlparse.split(script, strip_semicolon=True):
         statement = raw.strip()
@@ -228,9 +230,9 @@ def _tsql_tokens(script: str) -> list[_ScriptToken]:
             newline = script.find("\n", offset + 2)
             offset = len(script) if newline == -1 else newline + 1
         elif script.startswith("/*", offset):
-            offset = _tsql_comment_end(script, offset)
+            offset = _nested_comment_end(script, offset, "mssql")
         elif character in "'\"[":
-            end = _tsql_quoted_end(script, offset, "]" if character == "[" else character)
+            end = _quoted_end(script, offset, "]" if character == "[" else character, "mssql")
             tokens.append(_ScriptToken(script[offset:end], offset, end, quoted=True))
             offset = end
         else:
@@ -241,7 +243,138 @@ def _tsql_tokens(script: str) -> list[_ScriptToken]:
     return tokens
 
 
-def _tsql_quoted_end(script: str, start: int, delimiter: str) -> int:
+def _postgres_statements(script: str) -> tuple[str, ...]:
+    statements: list[str] = []
+    tokens: list[str] = []
+    statement_start = 0
+    offset = 0
+    length = len(script)
+
+    def flush(end: int) -> None:
+        if not tokens:
+            return
+        significant = " ".join(tokens)
+        if _TRANSACTION_CONTROL.fullmatch(significant) is not None:
+            return
+        statements.append(_strip_postgres_statement(script[statement_start:end]))
+
+    while offset < length:
+        character = script[offset]
+        if character.isspace() or character == "\ufeff":
+            offset += 1
+        elif script.startswith("--", offset):
+            newline = script.find("\n", offset + 2)
+            offset = length if newline == -1 else newline + 1
+        elif script.startswith("/*", offset):
+            offset = _nested_comment_end(script, offset, "postgresql")
+        elif character == ";":
+            flush(offset)
+            tokens.clear()
+            offset += 1
+            statement_start = offset
+        elif (
+            character in "Ee"
+            and offset + 1 < length
+            and script[offset + 1] == "'"
+            and (offset == 0 or not _is_pg_identifier_continue(script[offset - 1]))
+        ):
+            end = _postgres_escape_quoted_end(script, offset + 1)
+            tokens.append(script[offset:end])
+            offset = end
+        elif character in "'\"":
+            end = _quoted_end(script, offset, character, "postgresql")
+            tokens.append(script[offset:end])
+            offset = end
+        elif character == "$":
+            tag = _postgres_dollar_quote_tag(script, offset)
+            if tag is not None:
+                closing = script.find(tag, offset + len(tag))
+                if closing == -1:
+                    raise DatabaseOperationError(
+                        "postgresql SQL file contains an unterminated dollar-quoted value"
+                    )
+                end = closing + len(tag)
+                tokens.append(script[offset:end])
+                offset = end
+            else:
+                tokens.append(character)
+                offset += 1
+        elif _is_pg_identifier_start(character):
+            end = offset + 1
+            while end < length and _is_pg_identifier_continue(script[end]):
+                end += 1
+            tokens.append(script[offset:end])
+            offset = end
+        else:
+            tokens.append(character)
+            offset += 1
+
+    flush(length)
+    return tuple(statements)
+
+
+def _strip_postgres_statement(statement: str) -> str:
+    start = 0
+    end = len(statement)
+    while start < end and (statement[start].isspace() or statement[start] == "\ufeff"):
+        start += 1
+    while end > start and (statement[end - 1].isspace() or statement[end - 1] == "\ufeff"):
+        end -= 1
+    return statement[start:end]
+
+
+def _is_pg_identifier_start(character: str) -> bool:
+    return (
+        character == "_"
+        or ("A" <= character <= "Z")
+        or ("a" <= character <= "z")
+        or (ord(character) >= 0x80 and not character.isspace() and character != "\ufeff")
+    )
+
+
+def _is_pg_identifier_continue(character: str) -> bool:
+    return _is_pg_identifier_start(character) or ("0" <= character <= "9") or character == "$"
+
+
+def _is_pg_dollar_tag_continue(character: str) -> bool:
+    return _is_pg_identifier_start(character) or ("0" <= character <= "9")
+
+
+def _postgres_dollar_quote_tag(script: str, start: int) -> str | None:
+    length = len(script)
+    offset = start + 1
+    if offset >= length:
+        return None
+    if script[offset] == "$":
+        return "$$"
+    if not _is_pg_identifier_start(script[offset]):
+        return None
+    offset += 1
+    while offset < length and _is_pg_dollar_tag_continue(script[offset]):
+        offset += 1
+    if offset < length and script[offset] == "$":
+        return script[start : offset + 1]
+    return None
+
+
+def _postgres_escape_quoted_end(script: str, start: int) -> int:
+    offset = start + 1
+    length = len(script)
+    while offset < length:
+        character = script[offset]
+        if character == "\\":
+            offset += 2
+            continue
+        if character == "'":
+            if offset + 1 < length and script[offset + 1] == "'":
+                offset += 2
+                continue
+            return offset + 1
+        offset += 1
+    raise DatabaseOperationError("postgresql SQL file contains an unterminated quoted value")
+
+
+def _quoted_end(script: str, start: int, delimiter: str, dialect_label: str) -> int:
     offset = start + 1
     while offset < len(script):
         if script[offset] == delimiter:
@@ -250,10 +383,10 @@ def _tsql_quoted_end(script: str, start: int, delimiter: str) -> int:
                 continue
             return offset + 1
         offset += 1
-    raise DatabaseOperationError("mssql SQL file contains an unterminated quoted value")
+    raise DatabaseOperationError(f"{dialect_label} SQL file contains an unterminated quoted value")
 
 
-def _tsql_comment_end(script: str, start: int) -> int:
+def _nested_comment_end(script: str, start: int, dialect_label: str) -> int:
     depth = 1
     offset = start + 2
     while offset < len(script):
@@ -267,7 +400,7 @@ def _tsql_comment_end(script: str, start: int) -> int:
                 return offset
         else:
             offset += 1
-    raise DatabaseOperationError("mssql SQL file contains an unterminated comment")
+    raise DatabaseOperationError(f"{dialect_label} SQL file contains an unterminated comment")
 
 
 def resolve_operation_dsn(dsn: str | None, environment_name: str | None) -> ParsedDsn:

@@ -281,10 +281,10 @@ def test_database_clients_accept_urls_and_reject_wrong_async_mode() -> None:
 
 def test_database_session_maps_sqlalchemy_errors() -> None:
     class FailingConnection:
-        def execute(self, *_: object) -> Any:
+        def execute(self, *_: object, **__: object) -> Any:
             raise SQLAlchemyError("secret database details")
 
-        def exec_driver_sql(self, *_: object) -> Any:
+        def exec_driver_sql(self, *_: object, **__: object) -> Any:
             raise SQLAlchemyError("secret database details")
 
     session = DatabaseSession(cast(Any, FailingConnection()))
@@ -299,10 +299,10 @@ async def test_async_session_maps_sqlalchemy_errors_and_context_manager(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class FailingConnection:
-        async def execute(self, *_: object) -> Any:
+        async def execute(self, *_: object, **__: object) -> Any:
             raise SQLAlchemyError("secret database details")
 
-        async def exec_driver_sql(self, *_: object) -> Any:
+        async def exec_driver_sql(self, *_: object, **__: object) -> Any:
             raise SQLAlchemyError("secret database details")
 
     session = AsyncDatabaseSession(cast(Any, FailingConnection()))
@@ -1046,3 +1046,428 @@ def test_async_client_does_not_block_event_loop(database: MemoryDatabase) -> Non
             await client.close()
 
     assert asyncio.run(run()) == (((1,),), ((1,),))
+
+
+def test_sync_and_async_sessions_pass_no_parameters_option_for_literal_sql() -> None:
+    class FakeResult:
+        rowcount = 1
+        cursor = None
+
+        def keys(self) -> list[str]:
+            return ["value"]
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return [("50%",)]
+
+    class FakeDialect:
+        name = "postgresql"
+
+    class RecordingSyncConnection:
+        dialect = FakeDialect()
+
+        def __init__(self) -> None:
+            self.driver_calls: list[tuple[str, dict[str, object] | None]] = []
+            self.bound_calls: list[tuple[str, dict[str, object]]] = []
+
+        def exec_driver_sql(
+            self,
+            statement: str,
+            parameters: object = None,
+            execution_options: dict[str, object] | None = None,
+        ) -> FakeResult:
+            assert parameters is None
+            self.driver_calls.append((statement, execution_options))
+            return FakeResult()
+
+        def execute(self, statement: object, parameters: dict[str, object]) -> FakeResult:
+            self.bound_calls.append((str(statement), parameters))
+            return FakeResult()
+
+    class RecordingAsyncConnection:
+        def __init__(self) -> None:
+            self.driver_calls: list[tuple[str, dict[str, object] | None]] = []
+            self.bound_calls: list[tuple[str, dict[str, object]]] = []
+
+        async def exec_driver_sql(
+            self,
+            statement: str,
+            parameters: object = None,
+            execution_options: dict[str, object] | None = None,
+        ) -> FakeResult:
+            assert parameters is None
+            self.driver_calls.append((statement, execution_options))
+            return FakeResult()
+
+        async def execute(self, statement: object, parameters: dict[str, object]) -> FakeResult:
+            self.bound_calls.append((str(statement), parameters))
+            return FakeResult()
+
+    sync_connection = RecordingSyncConnection()
+    sync_session = DatabaseSession(cast(Any, sync_connection))
+    assert sync_session.query("SELECT '50%'").rows == (("50%",),)
+    assert sync_session.query("SELECT '100%%'", {}).rows == (("50%",),)
+    assert sync_session.execute("UPDATE t SET c = '50%'").row_count == 1
+    assert sync_session.execute("UPDATE t SET c = '100%%'", {}).row_count == 1
+    assert sync_session.execute_literal("UPDATE t SET c = '%s %(x)s'").row_count == 1
+    assert sync_session.query("SELECT :x", {"x": "50%"}).rows == (("50%",),)
+    assert sync_session.execute("UPDATE t SET c = :x", {"x": "50%"}).row_count == 1
+
+    assert sync_connection.driver_calls == [
+        ("SELECT '50%'", {"no_parameters": True}),
+        ("SELECT '100%%'", {"no_parameters": True}),
+        ("UPDATE t SET c = '50%'", {"no_parameters": True}),
+        ("UPDATE t SET c = '100%%'", {"no_parameters": True}),
+        ("UPDATE t SET c = '%s %(x)s'", {"no_parameters": True}),
+    ]
+    assert sync_connection.bound_calls == [
+        ("SELECT :x", {"x": "50%"}),
+        ("UPDATE t SET c = :x", {"x": "50%"}),
+    ]
+
+    async def verify_async() -> None:
+        async_connection = RecordingAsyncConnection()
+        async_session = AsyncDatabaseSession(cast(Any, async_connection))
+        assert (await async_session.query("SELECT '50%'")).rows == (("50%",),)
+        assert (await async_session.query("SELECT '100%%'", {})).rows == (("50%",),)
+        assert (await async_session.execute("UPDATE t SET c = '50%'")).row_count == 1
+        assert (await async_session.execute("UPDATE t SET c = '100%%'", {})).row_count == 1
+        assert (await async_session.query("SELECT :x", {"x": "50%"})).rows == (("50%",),)
+        assert (await async_session.execute("UPDATE t SET c = :x", {"x": "50%"})).row_count == 1
+
+        assert async_connection.driver_calls == [
+            ("SELECT '50%'", {"no_parameters": True}),
+            ("SELECT '100%%'", {"no_parameters": True}),
+            ("UPDATE t SET c = '50%'", {"no_parameters": True}),
+            ("UPDATE t SET c = '100%%'", {"no_parameters": True}),
+        ]
+        assert async_connection.bound_calls == [
+            ("SELECT :x", {"x": "50%"}),
+            ("UPDATE t SET c = :x", {"x": "50%"}),
+        ]
+
+    asyncio.run(verify_async())
+
+
+@pytest.mark.asyncio
+async def test_sqlite_sync_and_async_literal_sql_uses_do_execute_no_params(
+    database: MemoryDatabase,
+) -> None:
+    from sqlalchemy import event
+
+    sync_no_params: list[str] = []
+    sync_with_params: list[tuple[str, object]] = []
+    with DatabaseClient(database.dsn) as client:
+        event.listen(
+            client._engine,
+            "do_execute_no_params",
+            lambda _cursor, statement, _context: sync_no_params.append(statement),
+        )
+        event.listen(
+            client._engine,
+            "do_execute",
+            lambda _cursor, statement, params, _context: sync_with_params.append(
+                (statement, params)
+            ),
+        )
+        assert client.query("SELECT '50%', '100%%'").rows == (("50%", "100%%"),)
+        assert (
+            client.execute("UPDATE users SET name = '%s %(x)s 100%%' WHERE id = 1").row_count == 1
+        )
+        assert (
+            client.execute_script(("UPDATE users SET name = 'content_50%' WHERE id = 1",)).row_count
+            == 1
+        )
+        assert client.query("SELECT name FROM users WHERE name LIKE 'content_%'").rows == (
+            ("content_50%",),
+        )
+        assert client.query("SELECT name FROM users WHERE id = :id", {"id": 1}).rows == (
+            ("content_50%",),
+        )
+
+    assert sync_no_params == [
+        "SELECT '50%', '100%%'",
+        "UPDATE users SET name = '%s %(x)s 100%%' WHERE id = 1",
+        "UPDATE users SET name = 'content_50%' WHERE id = 1",
+        "SELECT name FROM users WHERE name LIKE 'content_%'",
+    ]
+    assert any(
+        statement == "SELECT name FROM users WHERE id = ?" and params == (1,)
+        for statement, params in sync_with_params
+    )
+
+    async_no_params: list[str] = []
+    async_with_params: list[tuple[str, object]] = []
+    async with AsyncDatabaseClient(database.dsn) as async_client:
+        event.listen(
+            async_client._engine.sync_engine,
+            "do_execute_no_params",
+            lambda _cursor, statement, _context: async_no_params.append(statement),
+        )
+        event.listen(
+            async_client._engine.sync_engine,
+            "do_execute",
+            lambda _cursor, statement, params, _context: async_with_params.append(
+                (statement, params)
+            ),
+        )
+        assert (await async_client.query("SELECT '50%', '100%%'")).rows == (("50%", "100%%"),)
+        assert (
+            await async_client.execute("UPDATE users SET name = '100%%' WHERE id = 1")
+        ).row_count == 1
+        assert (
+            await async_client.query("SELECT name FROM users WHERE id = :id", {"id": 1})
+        ).rows == (("100%%",),)
+
+    assert async_no_params == [
+        "SELECT '50%', '100%%'",
+        "UPDATE users SET name = '100%%' WHERE id = 1",
+    ]
+    assert async_with_params == [("SELECT name FROM users WHERE id = ?", (1,))]
+
+
+def test_psycopg_pymysql_asyncmy_and_pymssql_literal_percent_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncmy.cursors
+    import psycopg._queries
+    import pymssql._mssql
+    import pymysql.cursors
+    from sqlalchemy import create_engine, event
+
+    from dbtalk.database import connection as database_connection
+
+    class FakePgTransformer:
+        encoding = "utf-8"
+
+        def dump_sequence(self, params: object, formats: object) -> list[object]:
+            return []
+
+        def set_dumper_types(self, types: object, formats: object) -> None:
+            pass
+
+    class FakePgQuery(psycopg._queries.PostgresQuery):
+        def dump(self, vars: object) -> None:
+            self.params = None if vars is None else []
+
+    class FakePgCursor:
+        description = (("value", None, None, None, None, None, None),)
+        rowcount = 1
+
+        def __init__(self, log: list[tuple[str, object, str]]) -> None:
+            self._log = log
+
+        def execute(self, statement: str, params: object = None) -> None:
+            query = FakePgQuery(cast(Any, FakePgTransformer()))
+            query.convert(statement, cast(Any, params))
+            self._log.append((statement, params, query.query.decode("utf-8")))
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return [(self._log[-1][2],)]
+
+        def close(self) -> None:
+            pass
+
+    class FakePgConnection:
+        def __init__(self, log: list[tuple[str, object, str]]) -> None:
+            self._log = log
+
+        def add_notice_handler(self, _handler: object) -> None:
+            pass
+
+        def cursor(self) -> FakePgCursor:
+            return FakePgCursor(self._log)
+
+        def rollback(self) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class FakePyMySQLCursor:
+        description = (("value", None, None, None, None, None, None),)
+        rowcount = 1
+
+        def __init__(self, conn: object, log: list[tuple[str, object, str]]) -> None:
+            self._mogrifier = pymysql.cursors.Cursor(cast(Any, conn))
+            self._log = log
+
+        def execute(self, query: str, args: object = None) -> int:
+            rendered = self._mogrifier.mogrify(query, cast(Any, args))
+            self._log.append((query, args, rendered))
+            return 1
+
+        def fetchall(self) -> tuple[tuple[object, ...], ...]:
+            return ((self._log[-1][2],),)
+
+        def close(self) -> None:
+            pass
+
+    class FakePyMySQLConnection:
+        encoding = "utf8"
+
+        def __init__(self, log: list[tuple[str, object, str]]) -> None:
+            self._log = log
+
+        def character_set_name(self) -> str:
+            return "utf8mb4"
+
+        def literal(self, value: object) -> str:
+            return repr(value)
+
+        def escape(self, value: object, _mapping: object = None) -> str:
+            return repr(value)
+
+        def cursor(self) -> FakePyMySQLCursor:
+            return FakePyMySQLCursor(self, self._log)
+
+        def rollback(self) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class FakeMssqlCursor:
+        description = (("value", None, None, None, None, None, None),)
+        rowcount = 1
+
+        def __init__(self, log: list[tuple[str, object, str]]) -> None:
+            self._log = log
+
+        def execute(self, statement: str, params: object = pymssql._mssql.NoParams) -> None:
+            rendered = pymssql._mssql.substitute_params(statement, cast(Any, params))
+            self._log.append((statement, params, rendered.decode("utf-8")))
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return [(self._log[-1][2],)]
+
+        def fetchmany(self, _size: int) -> list[tuple[object, ...]]:
+            return []
+
+        def nextset(self) -> bool | None:
+            return None
+
+        def close(self) -> None:
+            pass
+
+    class FakeMssqlConnection:
+        def __init__(self, log: list[tuple[str, object, str]]) -> None:
+            self._log = log
+
+        def cursor(self) -> FakeMssqlCursor:
+            return FakeMssqlCursor(self._log)
+
+        def rollback(self) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    literal_statements = (
+        "SELECT '50%'",
+        "SELECT * FROM items WHERE name LIKE 'content_%'",
+        "SELECT '100%%'",
+        "UPDATE items SET body = '%s %(x)s 50% 100%%' WHERE id = 1",
+    )
+
+    for dsn, connection_factory in (
+        ("postgresql+psycopg://unused:unused@invalid.example/app", FakePgConnection),
+        ("mysql+pymysql://unused:unused@invalid.example/app", FakePyMySQLConnection),
+        ("mssql+pymssql://unused:unused@invalid.example/app", FakeMssqlConnection),
+    ):
+        log: list[tuple[str, object, str]] = []
+        no_params_events: list[str] = []
+        with_params_events: list[tuple[str, object]] = []
+        engine = create_engine(
+            dsn, creator=lambda factory=connection_factory, rec=log: factory(rec)
+        )
+        monkeypatch.setattr(engine.dialect, "initialize", lambda _conn: None)
+        event.listen(
+            engine,
+            "do_execute_no_params",
+            lambda _cursor, statement, _context, out=no_params_events: out.append(statement),
+        )
+        event.listen(
+            engine,
+            "do_execute",
+            lambda _cursor, statement, params, _context, out=with_params_events: out.append(
+                (statement, params)
+            ),
+        )
+        monkeypatch.setattr(
+            database_connection,
+            "create_engine",
+            lambda *_args, eng=engine, **_kwargs: eng,
+        )
+
+        with DatabaseClient(dsn) as client:
+            for sql in literal_statements[:3]:
+                assert client.query(sql).rows == ((sql,),)
+            assert client.execute(literal_statements[3]).row_count in {0, 1}
+            assert client.execute_script(literal_statements[2:]).row_count in {0, 2}
+            assert client.query("SELECT :val", {"val": "50%"}).row_count == 1
+
+        script_path = tmp_path / f"{dsn.split('+', 1)[0]}.sql"
+        script_path.write_text(f"{literal_statements[3]};\n", encoding="utf-8")
+        runner = CliRunner()
+        query_cli = runner.invoke(
+            cli, ["query", "--dsn", dsn, "--sql", "SELECT '100%%'", "--format", "json"]
+        )
+        assert query_cli.exit_code == 0, query_cli.output
+        assert json.loads(query_cli.stdout)["rows"] == [{"value": "SELECT '100%%'"}]
+
+        exec_sql_cli = runner.invoke(cli, ["exec", "--dsn", dsn, "--sql", literal_statements[3]])
+        assert exec_sql_cli.exit_code == 0, exec_sql_cli.output
+
+        exec_file_cli = runner.invoke(cli, ["exec", "--dsn", dsn, "--file", str(script_path)])
+        assert exec_file_cli.exit_code == 0, exec_file_cli.output
+
+        bound_cli = runner.invoke(
+            cli,
+            [
+                "query",
+                "--dsn",
+                dsn,
+                "--sql",
+                "SELECT :val",
+                "--param",
+                'val="50%"',
+                "--format",
+                "json",
+            ],
+        )
+        assert bound_cli.exit_code == 0, bound_cli.output
+
+        assert set(literal_statements).issubset(set(no_params_events))
+        literal_log_entries = [entry for entry in log if entry[0] in literal_statements]
+        assert len(literal_log_entries) >= 8
+        for raw_sql, sent_params, rendered_sql in literal_log_entries:
+            if dsn.startswith("mssql"):
+                assert sent_params is pymssql._mssql.NoParams
+            else:
+                assert sent_params is None
+            assert rendered_sql == raw_sql
+        assert any(
+            params == {"val": "50%"} or params == ("50%",) for _, params in with_params_events
+        )
+
+    class DummyAsyncmyConn:
+        encoding = "utf8"
+        loop = None
+
+        def escape(self, value: object, _mapping: object = None) -> str:
+            return repr(value)
+
+    asyncmy_cursor = asyncmy.cursors.Cursor(cast(Any, DummyAsyncmyConn()))
+    for sql in literal_statements:
+        assert asyncmy_cursor.mogrify(sql, None) == sql
+    with pytest.raises(TypeError):
+        asyncmy_cursor.mogrify("SELECT '50%'", ())

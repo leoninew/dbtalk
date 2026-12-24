@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from .dsn import ParsedDsn, parse_dsn
 from .models import DatabaseOperationError, ExecutionResult, QueryResult
 
+_NO_PARAMETERS_OPTIONS: dict[str, object] = {"no_parameters": True}
+
 
 class _MssqlCursor(Protocol):
     @property
@@ -75,7 +77,9 @@ class DatabaseSession:
             if parameters:
                 result = self._connection.execute(text(statement), dict(parameters))
             else:
-                result = self._connection.exec_driver_sql(statement)
+                result = self._connection.exec_driver_sql(
+                    statement, execution_options=_NO_PARAMETERS_OPTIONS
+                )
             columns = tuple(str(key) for key in result.keys())  # noqa: SIM118
             rows = tuple(tuple(row) for row in result.fetchall())
         except SQLAlchemyError as error:
@@ -91,7 +95,9 @@ class DatabaseSession:
             if parameters:
                 result = self._connection.execute(text(statement), dict(parameters))
             else:
-                result = self._connection.exec_driver_sql(statement)
+                result = self._connection.exec_driver_sql(
+                    statement, execution_options=_NO_PARAMETERS_OPTIONS
+                )
             return self._execution_result(result)
         except SQLAlchemyError as error:
             if self._deadline is not None and self._deadline.expired:
@@ -100,7 +106,9 @@ class DatabaseSession:
 
     def execute_literal(self, statement: str) -> ExecutionResult:
         try:
-            result = self._connection.exec_driver_sql(statement)
+            result = self._connection.exec_driver_sql(
+                statement, execution_options=_NO_PARAMETERS_OPTIONS
+            )
             return self._execution_result(result)
         except SQLAlchemyError as error:
             if self._deadline is not None and self._deadline.expired:
@@ -261,7 +269,9 @@ class AsyncDatabaseSession:
             if parameters:
                 result = await self._connection.execute(text(statement), dict(parameters))
             else:
-                result = await self._connection.exec_driver_sql(statement)
+                result = await self._connection.exec_driver_sql(
+                    statement, execution_options=_NO_PARAMETERS_OPTIONS
+                )
             columns = tuple(str(key) for key in result.keys())  # noqa: SIM118
             rows = tuple(tuple(row) for row in result.fetchall())
         except SQLAlchemyError as error:
@@ -275,7 +285,9 @@ class AsyncDatabaseSession:
             if parameters:
                 result = await self._connection.execute(text(statement), dict(parameters))
             else:
-                result = await self._connection.exec_driver_sql(statement)
+                result = await self._connection.exec_driver_sql(
+                    statement, execution_options=_NO_PARAMETERS_OPTIONS
+                )
         except SQLAlchemyError as error:
             raise DatabaseOperationError("database execution failed") from error
         return ExecutionResult(row_count=max(result.rowcount, 0))

@@ -55,7 +55,7 @@ class FakeConnection:
         self.execution_options_value = options
         return self
 
-    def exec_driver_sql(self, statement: str) -> FakeResult:
+    def exec_driver_sql(self, statement: str, *_: object, **__: object) -> FakeResult:
         self.statements.append(statement)
         if self.error is not None:
             raise self.error

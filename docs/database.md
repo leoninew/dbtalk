@@ -60,7 +60,7 @@ uv run dbtalk exec \
   --dry-run
 ```
 
-`query` 默认输出 `table`，也可使用 `--format json`。JSON 输出包含 `columns`、`rows` 和 `row_count`；日期时间、Decimal 和 BLOB 会转换为 JSON-safe 值。`query` 读取结果且不提交事务，`exec` 成功后提交并输出影响行数。SQLite、MySQL、PostgreSQL 的 `query` 另有数据库只读会话设置；所有引擎均不分析查询 SQL 文本。`--sql` 在传入 `--param` 时使用 SQLAlchemy 命名绑定；未传参数时按字面量执行，不会识别 SQL 字符串中的 `:name` 或 `:null`。`--file` 读取 UTF-8 脚本，使用同一写事务执行，不能与 `--sql` 或 `--param` 同时使用。非 SQL Server 文件沿用现有语句拆分并忽略独立的 `START TRANSACTION` / `COMMIT` / `BEGIN` / `ROLLBACK`。`--dry-run` 仅预览，不连接数据库、不写入；文件预览指定 DSN 时会离线解析以选择方言，单 SQL 预览沿用原有行为，不解析 DSN 或参数。
+`query` 默认输出 `table`，也可使用 `--format json`。JSON 输出包含 `columns`、`rows` 和 `row_count`；日期时间、Decimal 和 BLOB 会转换为 JSON-safe 值。`query` 读取结果且不提交事务，`exec` 成功后提交并输出影响行数。SQLite、MySQL、PostgreSQL 的 `query` 另有数据库只读会话设置；所有引擎均不分析查询 SQL 文本。`--sql` 在传入 `--param` 时使用 SQLAlchemy 命名绑定；未传参数（以及 `--file` 和 Python 同步/异步客户端未传 `parameters` 时）按无参数字面量执行，不会识别 SQL 字符串中的 `:name` 或 `:null`，也不会触发驱动层 `%` 占位符解析或改写 `%%`。`--file` 读取 UTF-8 脚本，使用同一写事务执行，不能与 `--sql` 或 `--param` 同时使用。PostgreSQL 脚本按 PostgreSQL 词法在顶层 `;` 拆分语句，支持标准单引号（仅 `''` 转义、`\` 按字面字符处理）、`E'...'` / `e'...'` 转义字符串、美元引号（`$$...$$` / `$tag$...$tag$`）、双引号标识符、`--` 行注释与嵌套 `/* ... */` 块注释，并在建连前校验未闭合字面量与注释（默认遵循 `standard_conforming_strings = on`，不支持 `psql` 元命令）；MySQL 与 SQLite 脚本沿用通用语句拆分。PostgreSQL、MySQL 与 SQLite 脚本均会忽略顶层独立的 `START TRANSACTION` / `COMMIT` / `BEGIN` / `ROLLBACK`（含 `TRANSACTION` / `WORK` 变体）。`--dry-run` 仅预览，不连接数据库、不写入；文件预览指定 DSN 时会离线解析以选择对应方言的拆分规则，未指定 DSN 时沿用通用语句预览，单 SQL 预览沿用原有行为，不解析 DSN 或参数。
 
 SQL Server 使用 `mssql+pymssql://`，仅支持同步客户端，uv 安装的驱动 wheel 无需系统 ODBC；不提供异步客户端或线程包装。`query` 和 `exec` 复用现有 SQLAlchemy 连接及事务调用，没有专用查询过滤器。SQL Server 查询连接退出时回滚未提交事务，但这不构成数据库权限只读。`pymssql` 的 `timeout` / `login_timeout` 设置有进程级影响，不承诺同进程并发连接的独立超时。
 
