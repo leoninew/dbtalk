@@ -122,23 +122,124 @@ def test_double_quotes_comments_bom_and_crlf() -> None:
     assert postgres_script_statements(";; -- only comment\n/* block */ ;") == ()
 
 
+def test_create_rule_parentheses_preserve_internal_semicolons() -> None:
+    rule = (
+        "CREATE RULE r AS ON INSERT TO t DO ALSO "
+        "(INSERT INTO a VALUES (1); INSERT INTO b VALUES (2))"
+    )
+    script = f"{rule}; SELECT 1;)"
+    assert postgres_script_statements(script) == (rule, "SELECT 1", ")")
+
+
+def test_begin_atomic_blocks_handle_case_member_access_and_non_atomic_begin() -> None:
+    function = (
+        "CREATE FUNCTION f(x integer DEFAULT CASE WHEN true THEN 1 ELSE 0 END) "
+        "RETURNS integer LANGUAGE SQL\n"
+        "BEGIN /* body */ ATOMIC\n"
+        "    SELECT 1 AS end, 2 AS case, t.end, t.case, 'END', \"end\", 'BEGIN ATOMIC' FROM t;\n"
+        "    RETURN CASE WHEN x > 0 THEN (CASE WHEN x > 10 THEN 2 ELSE 1 END) ELSE 0 END;\n"
+        "END"
+    )
+    empty_atomic = "CREATE FUNCTION noop() RETURNS void LANGUAGE SQL BEGIN ATOMIC END"
+    procedure = (
+        "CREATE OR REPLACE PROCEDURE p() LANGUAGE SQL\n"
+        "BEGIN\n"
+        "ATOMIC\n"
+        "    INSERT INTO a VALUES (1);\n"
+        "    INSERT INTO b VALUES (2);\n"
+        "END"
+    )
+    member_begin = "SELECT t.begin ATOMIC FROM t"
+    script = f"{function};\n{empty_atomic};\n{procedure};\n{member_begin};\nSELECT 1;"
+    assert postgres_script_statements(script) == (
+        function,
+        empty_atomic,
+        procedure,
+        member_begin,
+        "SELECT 1",
+    )
+
+
 def test_strips_only_top_level_transaction_control() -> None:
     script = """
     /* lead */ BEGIN;
+    BEGIN WORK;
     BEGIN TRANSACTION;
+    START TRANSACTION;
     START TRANSACTION WORK;
     SELECT 'BEGIN';
     DO $$ BEGIN PERFORM 1; COMMIT; ROLLBACK; END $$;
+    SAVEPOINT sp1;
+    RELEASE sp1;
+    RELEASE SAVEPOINT sp1;
+    ROLLBACK TO sp1;
     ROLLBACK TO SAVEPOINT sp1;
+    ROLLBACK WORK TO sp1;
+    ROLLBACK TRANSACTION TO SAVEPOINT sp1;
     COMMIT /* tail */ WORK;
+    COMMIT TRANSACTION;
     ROLLBACK;
+    ROLLBACK WORK;
+    ROLLBACK TRANSACTION;
+    END;
+    END WORK;
+    END /* c */ TRANSACTION;
+    START custom_token;
     """
     assert postgres_script_statements(script) == (
         "SELECT 'BEGIN'",
         "DO $$ BEGIN PERFORM 1; COMMIT; ROLLBACK; END $$",
+        "SAVEPOINT sp1",
+        "RELEASE sp1",
+        "RELEASE SAVEPOINT sp1",
+        "ROLLBACK TO sp1",
         "ROLLBACK TO SAVEPOINT sp1",
+        "ROLLBACK WORK TO sp1",
+        "ROLLBACK TRANSACTION TO SAVEPOINT sp1",
+        "START custom_token",
     )
     assert postgres_script_statements("BEGIN;\nCOMMIT;") == ()
+    assert postgres_script_statements("BEGIN;\nEND;") == ()
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 'secret_tx';",
+        "BEGIN READ ONLY; SELECT 'secret_tx';",
+        "START TRANSACTION READ ONLY; SELECT 'secret_tx';",
+        "COMMIT AND CHAIN; SELECT 'secret_tx';",
+        "COMMIT PREPARED 'secret_tx';",
+        "ROLLBACK AND NO CHAIN; SELECT 'secret_tx';",
+        "ROLLBACK PREPARED 'secret_tx';",
+        "END AND CHAIN; SELECT 'secret_tx';",
+        "BEGIN /* secret_tx */ IMMEDIATE;",
+        "BEGIN ATOMIC SELECT 'secret_tx'; END;",
+    ],
+)
+def test_transaction_control_options_fail_fast_without_engine_or_sql_echo(
+    script: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden_engine(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("preflight must finish before creating an engine")
+
+    monkeypatch.setattr(database_connection, "create_engine", forbidden_engine)
+    path = tmp_path / "tx_options.sql"
+    path.write_text(script, encoding="utf-8")
+
+    expected = "postgresql SQL files do not support transaction control options"
+    with pytest.raises(DatabaseOperationError, match=expected) as captured:
+        execute_sql_file_from_dsn(POSTGRES_DSN, None, path, timeout_seconds=10)
+    assert "secret_tx" not in format_cli_error(captured.value)
+
+    preview = CliRunner().invoke(
+        cli, ["exec", "--dsn", POSTGRES_DSN, "--file", str(path), "--dry-run"]
+    )
+    assert preview.exit_code != 0
+    assert expected in preview.output
+    assert "secret_tx" not in preview.output
 
 
 @pytest.mark.parametrize(
@@ -227,13 +328,9 @@ def test_dry_run_matches_execution_statements_without_connecting(
     assert executed == [expected, expected]
 
 
-def test_non_postgres_dialects_keep_existing_sqlparse_splitting() -> None:
+def test_legacy_sqlparse_dialects_keep_existing_splitting() -> None:
     mysql_escape = r"SELECT 'a\'b;c'; SELECT 2;"
     assert sql_script_statements(mysql_escape, dialect="mysql") == (
-        r"SELECT 'a\'b;c'",
-        "SELECT 2",
-    )
-    assert sql_script_statements(mysql_escape, dialect="sqlite") == (
         r"SELECT 'a\'b;c'",
         "SELECT 2",
     )
