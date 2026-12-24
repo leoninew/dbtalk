@@ -609,6 +609,85 @@ def test_sql_script_statements_keeps_procedure_body_and_dollar_quotes() -> None:
     assert statements[1] == "SELECT add_one(1)"
 
 
+def test_generic_sql_script_statements_uses_standard_sql_rules(tmp_path: Path) -> None:
+    script = (
+        "\ufeff"
+        "/* outer /* inner ; 'unterminated */ still ; comment */\r\n"
+        "BEGIN;\r\n"
+        "BEGIN WORK;\r\n"
+        "BEGIN TRANSACTION;\r\n"
+        "START TRANSACTION;\r\n"
+        "START TRANSACTION WORK;\r\n"
+        r"UPDATE t SET c = '$\alpha\'' + b; c';"
+        "\r\n"
+        'SELECT "a;b""c", "d\\", `e;f``g`, `h\\`, $tag$ x; y $tag$ FROM t;\r\n'
+        "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); "
+        "INSERT INTO b VALUES (2));\r\n"
+        "SAVEPOINT sp1;\r\n"
+        "RELEASE SAVEPOINT sp1;\r\n"
+        "ROLLBACK TO SAVEPOINT sp1;\r\n"
+        "END;\r\n"
+        "COMMIT WORK;\r\n"
+        "ROLLBACK TRANSACTION;\r\n"
+        "-- trailing comment without newline"
+    )
+    assert sql_script_statements(script) == (
+        r"UPDATE t SET c = '$\alpha\'' + b; c'",
+        'SELECT "a;b""c", "d\\", `e;f``g`, `h\\`, $tag$ x; y $tag$ FROM t',
+        "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); "
+        "INSERT INTO b VALUES (2))",
+        "SAVEPOINT sp1",
+        "RELEASE SAVEPOINT sp1",
+        "ROLLBACK TO SAVEPOINT sp1",
+        "END",
+    )
+
+    preview_file = tmp_path / "generic_preview.sql"
+    preview_file.write_text(script, encoding="utf-8")
+    preview = CliRunner().invoke(cli, ["exec", "--file", str(preview_file), "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert "SQL dry-run completed (7 statements)" in preview.output
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_message"),
+    [
+        ("SELECT 'unterminated_secret", "SQL file contains an unterminated quoted value"),
+        (r"SELECT 'a\'b;c'; SELECT 2;", "SQL file contains an unterminated quoted value"),
+        ('SELECT "unterminated_secret', "SQL file contains an unterminated quoted value"),
+        ("SELECT `unterminated_secret", "SQL file contains an unterminated quoted value"),
+        ("SELECT $$unterminated_secret", "SQL file contains an unterminated dollar-quoted value"),
+        ("/* outer /* inner */ unterminated_secret", "SQL file contains an unterminated comment"),
+        (
+            "BEGIN READ ONLY; SELECT 'unterminated_secret';",
+            "SQL files do not support transaction control options in single-transaction execution",
+        ),
+        (
+            "COMMIT AND CHAIN; SELECT 'unterminated_secret';",
+            "SQL files do not support transaction control options in single-transaction execution",
+        ),
+    ],
+)
+def test_generic_sql_script_preflight_errors_are_natural_and_sanitized(
+    script: str,
+    expected_message: str,
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(DatabaseOperationError) as captured:
+        sql_script_statements(script)
+    message = str(captured.value)
+    assert message == expected_message
+    assert not message.startswith(" ")
+    assert "unterminated_secret" not in message
+
+    path = tmp_path / "generic_error.sql"
+    path.write_text(script, encoding="utf-8")
+    preview = CliRunner().invoke(cli, ["exec", "--file", str(path), "--dry-run"])
+    assert preview.exit_code != 0
+    assert expected_message in preview.output
+    assert "unterminated_secret" not in preview.output
+
+
 def test_read_sql_file_rejects_missing_empty_and_directory(tmp_path: Path) -> None:
     missing = tmp_path / "missing.sql"
     with pytest.raises(DatabaseOperationError, match="SQL file does not exist"):

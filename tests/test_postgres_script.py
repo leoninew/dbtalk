@@ -326,12 +326,3 @@ def test_dry_run_matches_execution_statements_without_connecting(
         "DO $$ BEGIN PERFORM 1; END $$",
     )
     assert executed == [expected, expected]
-
-
-def test_legacy_sqlparse_dialects_keep_existing_splitting() -> None:
-    mysql_escape = r"SELECT 'a\'b;c'; SELECT 2;"
-    assert sql_script_statements(mysql_escape, dialect="mysql") == (
-        r"SELECT 'a\'b;c'",
-        "SELECT 2",
-    )
-    assert sql_script_statements(mysql_escape) == (r"SELECT 'a\'b;c'", "SELECT 2")

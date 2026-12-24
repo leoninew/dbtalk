@@ -3,19 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, cast
-
-import sqlparse
-from sqlparse import tokens as sql_tokens
+from typing import Literal
 
 from .models import DatabaseDriver, DatabaseOperationError
 
-_LEGACY_TRANSACTION_CONTROL = re.compile(
-    r"^(?:START\s+TRANSACTION|BEGIN(?:\s+TRANSACTION)?|COMMIT|ROLLBACK)(?:\s+WORK)?$",
-    re.IGNORECASE,
-)
 _TSQL_WORD = re.compile(r"[\w@#$]+")
 _MysqlBlockKind = Literal["begin", "if", "case_stmt", "case_expr", "loop", "while", "repeat"]
 _MYSQL_END_CLAUSE_WORDS = frozenset({"IF", "CASE", "LOOP", "WHILE", "REPEAT"})
@@ -103,6 +96,15 @@ _MSSQL_SPEC = DialectScriptSpec(
     end_is_commit_alias=False,
     block_mode="none",
 )
+_GENERIC_SPEC = DialectScriptSpec(
+    name="",
+    nested_block_comments=True,
+    dollar_quotes=True,
+    backtick_identifiers=True,
+    strip_transaction_control=True,
+    end_is_commit_alias=False,
+    block_mode="none",
+)
 _SPECS: dict[DatabaseDriver, DialectScriptSpec] = {
     "postgresql": _POSTGRES_SPEC,
     "sqlite": _SQLITE_SPEC,
@@ -114,37 +116,12 @@ _SPECS: dict[DatabaseDriver, DialectScriptSpec] = {
 def sql_script_statements(script: str, *, dialect: DatabaseDriver | None = None) -> tuple[str, ...]:
     """Split a SQL script into executable statements or batches for a dialect."""
 
-    spec = _SPECS.get(dialect) if dialect is not None else None
-    if spec is None:
-        return _legacy_sqlparse_statements(script)
+    spec = _SPECS[dialect] if dialect is not None else _GENERIC_SPEC
     if spec.batch_separator == "go":
         return _tsql_batches(script, spec)
     if spec.supports_delimiter:
         return _delimited_statements(script, spec)
     return _semicolon_statements(script, spec)
-
-
-def _legacy_sqlparse_statements(script: str) -> tuple[str, ...]:
-    statements: list[str] = []
-    for raw in sqlparse.split(script, strip_semicolon=True):
-        statement = raw.strip()
-        if not statement:
-            continue
-        significant = _significant_sql(statement)
-        if not significant or _LEGACY_TRANSACTION_CONTROL.fullmatch(significant) is not None:
-            continue
-        statements.append(statement)
-    return tuple(statements)
-
-
-def _significant_sql(statement: str) -> str:
-    parts: list[str] = []
-    tokenize = cast(Callable[[str], Iterator[tuple[object, str]]], sqlparse.lexer.tokenize)
-    for ttype, value in tokenize(statement):
-        if ttype in sql_tokens.Comment or ttype in (sql_tokens.Whitespace, sql_tokens.Newline):
-            continue
-        parts.append(value)
-    return " ".join(parts).strip().rstrip(";").strip()
 
 
 def _tsql_batches(script: str, spec: DialectScriptSpec) -> tuple[str, ...]:
@@ -430,7 +407,7 @@ def _scan_token(
             closing = script.find(tag, offset + len(tag))
             if closing == -1:
                 raise DatabaseOperationError(
-                    f"{spec.name} SQL file contains an unterminated dollar-quoted value"
+                    f"{_sql_file_subject(spec.name)} contains an unterminated dollar-quoted value"
                 )
             end = closing + len(tag)
             return _ScriptToken("quoted", script[offset:end], "", offset, end), end
@@ -487,9 +464,14 @@ def _classify_transaction_control(
     return "keep"
 
 
+def _sql_file_subject(dialect_label: str, *, plural: bool = False) -> str:
+    noun = "SQL files" if plural else "SQL file"
+    return f"{dialect_label} {noun}" if dialect_label else noun
+
+
 def _transaction_option_error(spec: DialectScriptSpec) -> DatabaseOperationError:
     return DatabaseOperationError(
-        f"{spec.name} SQL files do not support transaction control options "
+        f"{_sql_file_subject(spec.name, plural=True)} do not support transaction control options "
         "in single-transaction execution"
     )
 
@@ -725,7 +707,7 @@ def _parse_delimiter_directive(
     delimiter = raw_argument.strip(" \t\r")
     if not delimiter or any(char.isspace() for char in delimiter) or "\\" in delimiter:
         raise DatabaseOperationError(
-            f"{dialect_label} SQL file contains an invalid DELIMITER directive"
+            f"{_sql_file_subject(dialect_label)} contains an invalid DELIMITER directive"
         )
     return delimiter, next_offset
 
@@ -812,7 +794,9 @@ def _backslash_quoted_end(
                 continue
             return offset + 1
         offset += 1
-    raise DatabaseOperationError(f"{dialect_label} SQL file contains an unterminated quoted value")
+    raise DatabaseOperationError(
+        f"{_sql_file_subject(dialect_label)} contains an unterminated quoted value"
+    )
 
 
 def _conditional_comment_end(script: str, start: int, dialect_label: str) -> int:
@@ -834,7 +818,9 @@ def _conditional_comment_end(script: str, start: int, dialect_label: str) -> int
             offset = _quoted_end(script, offset, "`", dialect_label, escape_double=True)
         else:
             offset += 1
-    raise DatabaseOperationError(f"{dialect_label} SQL file contains an unterminated comment")
+    raise DatabaseOperationError(
+        f"{_sql_file_subject(dialect_label)} contains an unterminated comment"
+    )
 
 
 def _quoted_end(
@@ -853,13 +839,17 @@ def _quoted_end(
                 continue
             return offset + 1
         offset += 1
-    raise DatabaseOperationError(f"{dialect_label} SQL file contains an unterminated quoted value")
+    raise DatabaseOperationError(
+        f"{_sql_file_subject(dialect_label)} contains an unterminated quoted value"
+    )
 
 
 def _block_comment_end(script: str, start: int, dialect_label: str) -> int:
     closing = script.find("*/", start + 2)
     if closing == -1:
-        raise DatabaseOperationError(f"{dialect_label} SQL file contains an unterminated comment")
+        raise DatabaseOperationError(
+            f"{_sql_file_subject(dialect_label)} contains an unterminated comment"
+        )
     return closing + 2
 
 
@@ -877,7 +867,9 @@ def _nested_comment_end(script: str, start: int, dialect_label: str) -> int:
                 return offset
         else:
             offset += 1
-    raise DatabaseOperationError(f"{dialect_label} SQL file contains an unterminated comment")
+    raise DatabaseOperationError(
+        f"{_sql_file_subject(dialect_label)} contains an unterminated comment"
+    )
 
 
 __all__ = [
